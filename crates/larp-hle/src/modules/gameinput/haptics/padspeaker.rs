@@ -6,8 +6,9 @@
 //! from the groups that carry them on this build (`LARP_PADSPEAKER_GROUPS`,
 //! group indices, default `117..=124`: the mono voice groups the scanner,
 //! GPS and phone-call voices play through), in front of each group's output
-//! step, like `PadHaptics`. They also stay on the main mix unless
-//! `LARP_PADSPEAKER_MOVE=1`. Those groups run hot (peaks above 0 dBFS before
+//! step, like `PadHaptics`. While a pad's speaker takes them they leave the
+//! main mix, as on the PS5 (`LARP_PADSPEAKER_MOVE=0` keeps them on both).
+//! Those groups run hot (peaks above 0 dBFS before
 //! the mix's gain), hence the default gain of -12 dB
 //! (`LARP_PADSPEAKER_GAIN_DB`) and a soft clip.
 //!
@@ -18,6 +19,8 @@
 //! It peaks some 18 dB under the voices, so it is raised by
 //! `LARP_PADSPEAKER_RING_DB` (default 18) while `PadHaptics` vibrates, as it
 //! does with every ring. The few other sounds put there directly stay low.
+//! While it rings, the ring leaves the main mix too (unless
+//! `LARP_PADSPEAKER_MOVE=0`): Bed's front pair keeps only its submixes'.
 //!
 //! The group indices belong to one build of the title. The mixer hook already
 //! needs that build's code at its address; on top of that nothing is taken
@@ -220,7 +223,7 @@ pub(super) fn init() {
     );
     *rings() = vec![VecDeque::with_capacity(BACKLOG + 256); slots + 1];
     MOVE.store(
-        flag("LARP_PADSPEAKER_MOVE") == Some(true),
+        flag("LARP_PADSPEAKER_MOVE") != Some(false),
         Ordering::Relaxed,
     );
     let gain_db = std::env::var("LARP_PADSPEAKER_GAIN_DB")
@@ -342,6 +345,32 @@ unsafe fn silence(group: usize) {
     }
 }
 
+/// Sets Bed Channels' front pair to its submixes' alone, taking what was put
+/// there directly (the ring) off the main mix.
+///
+/// # Safety
+/// `group` is group 0 during its output step.
+unsafe fn keep_submixes(group: usize) {
+    let front = SUBMIX_FRONT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // SAFETY: as `channel_of`.
+    unsafe {
+        let channels =
+            std::ptr::read_volatile((group + super::GROUP_CHANNELS) as *const u32) as usize;
+        for c in 0..channels.min(2) {
+            let b = *((group + super::GROUP_BUFFERS) as *const *mut f32).add(c);
+            if b.is_null() {
+                continue;
+            }
+            let out = std::slice::from_raw_parts_mut(b, super::FRAME);
+            for (i, o) in out.iter_mut().enumerate() {
+                *o = front.iter().map(|f| f[c][i]).sum();
+            }
+        }
+    }
+}
+
 /// In front of `group`'s output step, on the title's mixer thread.
 ///
 /// # Safety
@@ -381,6 +410,9 @@ pub(super) unsafe fn observe(base: usize, group: usize) {
         {
             raise_ring(&mut ring);
             push(RING_SLOT.load(Ordering::Relaxed), &ring);
+            if MOVE.load(Ordering::Relaxed) && seen_within(&VIBRATION_SEEN, VIBRATION_HOLD) {
+                keep_submixes(group);
+            }
         }
         if group == haptics_at {
             if (0..2).any(|c| {
@@ -687,19 +719,30 @@ mod tests {
         m.step(126);
         assert!(taken().is_empty());
 
-        // The phone vibrates with its ring: the ring slides up, then holds.
+        // The phone vibrates with its ring: the ring slides up, then holds,
+        // and leaves the main mix (Bed keeps SFX Mix and Speech).
         m.step(0);
         let ring = taken();
         assert!(ring[0] < 0.31 && (ring[255] - 0.6).abs() < 1e-5, "{ring:?}");
         assert!(ring.windows(2).all(|w| w[1] - w[0] < 0.01));
+        assert!(
+            m.buffers[0..2]
+                .iter()
+                .flatten()
+                .all(|s| (s - 0.3).abs() < 1e-6)
+        );
+        m.set(0, 0.7, 0.5);
         m.step(0);
         assert!(taken().iter().all(|s| (s - 0.6).abs() < 1e-5));
         // A running engine is no ring, so it comes back down.
         std::thread::sleep(VIBRATION_HOLD);
         m.set(126, 0.035, 0.035);
         m.step(126);
+        m.set(0, 0.7, 0.5);
         m.step(0);
         assert!((taken()[255] - 0.3).abs() < 1e-5);
+        // Not ringing: what was put in Bed stays on the main mix.
+        assert_eq!(m.buffers[0][0], 0.7);
         m.step(0);
         assert!(taken().iter().all(|s| (s - 0.3).abs() < 1e-5));
 
