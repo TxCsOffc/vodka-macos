@@ -278,13 +278,29 @@ pub(crate) fn sent(queue: usize, beside: bool) {
     let _ = (queue, beside);
 }
 
+/// Lightweight release-build counters for the macOS rate log (`g_wait_by`,
+/// `c_wait_by`), tracking per-queue cross-queue waits by `WHY_*` and untold
+/// graphics sends by `SEND_*`.
+static MAC_WAITS: [[std::sync::atomic::AtomicU64; 6]; 2] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 6] }; 2];
+static MAC_UNTOLD_SENDS: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// Swaps and returns the macOS cross-queue wait counters since the last sample.
+pub(crate) fn take_mac_waits() -> ([[u64; 6]; 2], [u64; 6]) {
+    let waits = MAC_WAITS.each_ref().map(|q| q.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed)));
+    let sends = MAC_UNTOLD_SENDS.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed));
+    (waits, sends)
+}
+
 /// Host queue `queue` was told to wait for the other, for `why`
-/// (diagnostics).
+/// (diagnostics + macOS rate log).
 pub(crate) fn waited(queue: usize, why: usize) {
+    if queue < 2 && why < 6 {
+        MAC_WAITS[queue][why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     #[cfg(feature = "diagnostics")]
     count(queue, 3 + why);
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = (queue, why);
 }
 
 /// The textures `crate::host`'s `untold` and `bracketed` found for a
@@ -302,12 +318,13 @@ pub(crate) fn untold_textures(queue: usize, found: [u32; 2], waited: bool) {
 }
 
 /// The graphics queue was told to wait for [`WHY_UNTOLD`] by a send of the
-/// layer's of `kind` (a `SEND_` place; diagnostics).
+/// layer's of `kind` (a `SEND_` place; diagnostics + macOS rate log).
 pub(crate) fn untold_send(kind: usize) {
+    if kind < 6 {
+        MAC_UNTOLD_SENDS[kind].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     #[cfg(feature = "diagnostics")]
     UNTOLD_SENDS[kind].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = kind;
 }
 
 /// A settle waited while compute flights were in the air (diagnostics).

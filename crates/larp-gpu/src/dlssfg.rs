@@ -208,11 +208,17 @@ fn raise_most(known: &AtomicU32, most: u32) {
     known.fetch_max(most, Relaxed);
 }
 
+/// Whether macOS motion-vector frame generation (used for 3x/4x and as a 2x
+/// fallback if MetalFX fails) is allowed.
+fn mvfg_enabled() -> bool {
+    on_macos() && std::env::var("LARP_MVFG_FALLBACK").as_deref() != Ok("0")
+}
+
 /// `offered`, what [`prepare`] found for `generator`, or for DLSS what
 /// Streamline has said since (capped only if Streamline explicitly stepped down).
 fn most_now(generator: Generator, offered: u32) -> u32 {
     if on_macos() && generator == Generator::Dlss {
-        return offered.min(1);
+        return offered.min(if mvfg_enabled() { MOST_GENERATED } else { 1 });
     }
     let base = most_for(generator, offered, DLSS_MOST.load(Relaxed));
     match (generator, crate::streamline::stepped_down_max()) {
@@ -466,7 +472,8 @@ fn available_dlss() -> Result<u32, String> {
         if CAMERA_SOURCE.get().is_none() {
             return Err(NO_CAMERA_HOOK.to_owned());
         }
-        return crate::dlss::ngx().filter(|ngx| ngx.metalfx_fg).map(|_| 1)
+        let cap = if mvfg_enabled() { MOST_GENERATED } else { 1 };
+        return crate::dlss::ngx().filter(|ngx| ngx.metalfx_fg).map(|_| cap)
             .ok_or_else(|| "D3DMetal did not offer MetalFX interpolation".to_owned());
     }
     if !crate::streamline::active() {
@@ -1062,6 +1069,8 @@ struct Made {
     render: [u32; 2],
     /// FSR's creation flags ([`crate::fsrfg::flags`]).
     flags: u32,
+    /// True when macOS uses MVFG (3x/4x or MetalFX fallback) rather than MetalFX 2x.
+    motion: bool,
 }
 
 enum Context {
@@ -1572,7 +1581,7 @@ fn switch(
             });
         }
     }
-    if generator == Generator::Dlss && on_macos() && std::env::var("LARP_MVFG_FALLBACK").as_deref() != Ok("0") {
+    if generator == Generator::Dlss && mvfg_enabled() {
         crate::mvfg::prewarm(&host.device);
     }
     GENERATED_EACH.store(wanted, Relaxed);
@@ -1654,7 +1663,7 @@ pub(crate) fn present(
         // Only filter the scheduling estimate. The interpolator needs the
         // actual simulation step even on a frame that waited for shaders.
         let step = now.duration_since(last);
-        p.interval = pacing::estimate(p.interval, p.step, step, each == 1 && on_macos() && pacing::enabled());
+        p.interval = pacing::estimate(p.interval, p.step, step, each >= 1 && on_macos() && pacing::enabled());
         p.step = step;
     }
     let inputs = held(&SUBMITTED).take();
@@ -1702,12 +1711,13 @@ pub(crate) fn present(
     }
     let failed = &FAILED[generator.index()];
     let picture = (size[0], size[1], format.0);
-    let motion = p.motion_fallback && generator == Generator::Dlss;
+    let motion = generator == Generator::Dlss && on_macos() && (p.motion_fallback || each > 1);
     let wanted = Made {
         generator,
         picture,
         render: if motion { inputs.vectors_size } else { inputs.render },
         flags: crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format),
+        motion,
     };
     if p.refused == Some(wanted) {
         return aside(p, failed);
@@ -1729,14 +1739,13 @@ pub(crate) fn present(
     let mut made = None;
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
-    let motion_fallback = p.motion_fallback;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     let back = inline_midpoint(generator, each, reset).then(|| p.back_buffer()).flatten();
     let mut panel = None;
     let ran = p.run(host, |list| {
         if feature.is_none() {
-            made = Some(make_feature(list, wanted, motion_fallback).map(Arc::new));
+            made = Some(make_feature(list, wanted, motion).map(Arc::new));
             feature = made.clone().flatten();
         }
         // SAFETY: an open list of ours; the title's textures, read where
@@ -1878,7 +1887,7 @@ pub(crate) fn present(
             }
             p.failures += 1;
             if p.failures >= FAILURES_TO_GIVE_UP && generator == Generator::Dlss && on_macos()
-                && !p.motion_fallback && std::env::var("LARP_MVFG_FALLBACK").as_deref() != Ok("0")
+                && !motion && mvfg_enabled()
             {
                 // Keep the last NGX feature alive until its list has retired.
                 if let Some(old) = p.feature.take() {
@@ -2555,5 +2564,20 @@ mod tests {
         in_flight.pop();
         assert_eq!(copy_slot(&pool, |&key| key == last), Some(CopySlot::Reuse(last)));
         assert_eq!(copy_slot(&pool, |&key| key == 0), Some(CopySlot::Replace(last)));
+    }
+
+    #[test]
+    fn made_distinguishes_metalfx_and_mvfg_backends() {
+        use super::{Generator, MOST_GENERATED, Made};
+        assert_eq!(MOST_GENERATED, 3);
+        let metalfx = Made {
+            generator: Generator::Dlss,
+            picture: (1920, 1080, 28),
+            render: [1280, 720],
+            flags: 0,
+            motion: false,
+        };
+        let mvfg = Made { motion: true, ..metalfx };
+        assert_ne!(metalfx, mvfg);
     }
 }

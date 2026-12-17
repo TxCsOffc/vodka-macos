@@ -184,6 +184,12 @@ struct Copies {
     gpu: u64,
     /// Our pass that writes a bottom level's copy ([`TRIANGLES`]).
     triangles: Pass,
+    /// Fast-path PSO sharing `triangles.root` for `R32G32B32_FLOAT` + `R16_UINT`.
+    triangles_f32_u16: ID3D12PipelineState,
+    /// Mega-batched pass that copies many geometries sharing `(vb, ib)` buffers
+    /// in a single `Dispatch` ([`TRIANGLES_BATCH`]), avoiding per-geometry UAV
+    /// barrier serialization on `copies._pool`.
+    triangles_batch: Pass,
     /// Our pass that copies a range of the pool to another ([`COPY`]).
     copy: Pass,
     /// [`INSTANCES`], which also writes the instance array.
@@ -313,6 +319,8 @@ fn make_ready() -> Option<Ready> {
 /// made whole.
 fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let triangles = pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT)?;
+    let triangles_f32_u16 = pass_pso(device, "triangle positions (f32/u16)", TRIANGLES_F32_U16, &triangles.root)?;
+    let triangles_batch = pass(device, "triangle positions (batched)", TRIANGLES_BATCH, &TRIANGLES_BATCH_ROOT)?;
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
     let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
     const WHAT: &str = "ray tracing positions' pool";
@@ -335,7 +343,7 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     // SAFETY: a live buffer.
     let gpu = unsafe { pool.GetGPUVirtualAddress() };
     *ranges() = Some(Pool::new(size, sparse));
-    Some(Copies { _pool: pool, gpu, triangles, copy, instances })
+    Some(Copies { _pool: pool, gpu, triangles, triangles_f32_u16, triangles_batch, copy, instances })
 }
 
 /// The first dwords of the counts buffer: the sites' counters, the instance misses, then the
@@ -1353,25 +1361,75 @@ fn ended(at: u64, gone: Option<Structure>) {
 /// [`SLABS`] and the positions' pool as the structures drop), and no lock of this module is held
 /// where the pager's are taken.
 pub(crate) fn released(at: usize, len: usize) {
-    if made().is_none() || len == 0 {
+    if len != 0 {
+        released_many(&[(at, len)]);
+    }
+}
+
+/// Batched version of [`released`]: ends every prebuilt RT structure across all
+/// `[at, at + len)` ranges under a single `MAP` and `HEAP_SLOTS` lock acquisition.
+pub(crate) fn released_many(ranges: &[(usize, usize)]) {
+    if made().is_none() || ranges.is_empty() {
         return;
     }
-    let (from, to) = (at as u64, at as u64 + len as u64);
     let ended_here: Vec<(u64, Structure)> = {
         let mut m = map();
         let Some(m) = m.as_mut() else { return };
-        let names: Vec<u64> = m.range(from..to).map(|(&a, _)| a).collect();
-        names.into_iter().filter_map(|a| gone(m, a).map(|s| (a, s))).collect()
-    };
-    for (name, s) in ended_here {
-        C[C_ENDED_WITH_MEMORY].fetch_add(1, Ordering::Relaxed);
-        if s.lease.is_none() {
-            C[C_ENDED_UNLEASED].fetch_add(1, Ordering::Relaxed);
+        let mut out = Vec::new();
+        let mut names = Vec::new();
+        for &(at, len) in ranges {
+            if len == 0 {
+                continue;
+            }
+            let (from, to) = (at as u64, at as u64 + len as u64);
+            names.clear();
+            names.extend(m.range(from..to).map(|(&a, _)| a));
+            for &a in &names {
+                if let Some(s) = gone(m, a) {
+                    out.push((a, s));
+                }
+            }
         }
-        #[cfg(feature = "diagnostics")]
-        with(&ENDED, |e| e.insert(name, ()));
-        ended(name, Some(s));
+        out
+    };
+    if ended_here.is_empty() {
+        return;
     }
+    let unleased = ended_here.iter().filter(|(_, s)| s.lease.is_none()).count() as u64;
+    C[C_ENDED_WITH_MEMORY].fetch_add(ended_here.len() as u64, Ordering::Relaxed);
+    if unleased != 0 {
+        C[C_ENDED_UNLEASED].fetch_add(unleased, Ordering::Relaxed);
+    }
+    let retired_slots: Vec<_> = {
+        let mut slots = heap_slots();
+        if let Some(s) = slots.as_mut() {
+            ended_here.iter().filter_map(|(name, _)| s.built.remove(name)).collect()
+        } else {
+            Vec::new()
+        }
+    };
+    for old in retired_slots {
+        crate::host::retire(old);
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        with(&ENDED, |e| {
+            for (name, _) in &ended_here {
+                e.insert(*name, ());
+            }
+        });
+        with(&MADE, |m| {
+            for (name, _) in &ended_here {
+                m.remove(name);
+            }
+        });
+        with(&TOPS, |m| {
+            for (name, _) in &ended_here {
+                m.remove(name);
+            }
+        });
+    }
+    drop(ended_here);
 }
 
 /// The host GPU address of the top level a structure view names, for a translated query
@@ -2319,6 +2377,10 @@ struct Job {
     count: u32,
     /// Bottom level: the geometry descriptions (host addresses).
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
+    /// Underlying D3D12 resource identity `[vb_res, ib_res]` for each entry in
+    /// `geometries` (`0` when unused or pending decode), so `write_copies` can
+    /// safely mega-batch geometries backed by the same buffers.
+    geom_res: Vec<[usize; 2]>,
     /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap, ib bytes).
     decodes: Vec<(usize, (u64, u64), u32, bool, u32)>,
     /// Bottom level: quantised positions (vertex format 16) to decode (geometry, source of the
@@ -2377,7 +2439,8 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
-    let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
+    let mut inline = [0; 16];
+    let scratches = build_scratch_addresses(descs as u64, count, &mut inline);
     let ordered_scratches = ordered_scratch_addresses(&scratches);
     let mut jobs = Vec::new();
     for i in 0..count {
@@ -2401,7 +2464,9 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
             let Some(placement) = placed(dest, need, job.top, what) else { continue };
-            let Some(scratch) = title_scratch(dest, scratches[i as usize], &ordered_scratches) else { continue };
+            let Some(scratch) = title_scratch(dest, scratches[i as usize], &ordered_scratches, i as usize) else {
+                continue;
+            };
             if let Placement::Block(block, span) = placement {
                 job.block = Some(block);
                 job.span = span.map(|s| (s, need));
@@ -2424,7 +2489,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
 /// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
 /// counted (the record at `dest` ends), when the description names no scratch, the address
 /// is in no memory the card owns, or its host address is not on 256 bytes.
-fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
+fn title_scratch(dest: u64, at: u64, all: &[u64], index: usize) -> Option<(u64, u64)> {
     let refuse = |why: usize| {
         C[why].fetch_add(1, Ordering::Relaxed);
         map().as_mut().and_then(|m| gone(m, dest));
@@ -2444,7 +2509,7 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
         return refuse(C_SCRATCH_NOT_OWNED);
     };
     let left = copy.left(at);
-    let range = scratch_range(all, at, left);
+    let range = scratch_range(all, at, left, index);
     let gpu = copy.gpu(at);
     // D3D12 wants a build's scratch on 256 bytes; the title's are (its cursor steps by 256 from
     // its buffer's start), so the host's are when the copy begins where the title's buffer does.
@@ -2453,6 +2518,39 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
     }
     COPIES.with(|c| c.borrow_mut().push((copy, at, range)));
     Some((gpu, range))
+}
+
+// Keep the descriptor order for indexing jobs, including failed reads.
+fn build_scratch_addresses(descs: u64, count: u64, inline: &mut [u64]) -> std::borrow::Cow<'_, [u64]> {
+    let addresses = (0..count).map(|i| read::<u64>(descs + i * 80 + 0x28).unwrap_or(0));
+    if let Some(short) = inline.get_mut(..count as usize) {
+        for (slot, at) in short.iter_mut().zip(addresses) {
+            *slot = at;
+        }
+        std::borrow::Cow::Borrowed(short)
+    } else {
+        std::borrow::Cow::Owned(addresses.collect())
+    }
+}
+
+#[test]
+fn scratch_addresses_keep_descriptor_order_across_inline_capacity() {
+    for count in [0usize, 1, 15, 16, 17, 64] {
+        let mut records = vec![0u8; count * 80 + 1];
+        let expected: Vec<u64> = (0..count).map(|i| [0x4000u64, 0x1000, 0, 0x1000][i % 4]).collect();
+        for (record, address) in records[1..].chunks_exact_mut(80).zip(&expected) {
+            record[0x28..0x30].copy_from_slice(&address.to_le_bytes());
+        }
+        let mut inline = [0; 16];
+        let addresses = build_scratch_addresses(records[1..].as_ptr() as u64, count as u64, &mut inline);
+        assert_eq!(matches!(addresses, std::borrow::Cow::Owned(_)), count > 16);
+        assert_eq!(addresses.as_ref(), expected);
+        let sorted = ordered_scratch_addresses(&addresses);
+        for (index, &at) in addresses.iter().enumerate() {
+            let next = expected.iter().copied().filter(|&x| x > at).min();
+            assert_eq!(scratch_range(&sorted, at, 0x5000, index), next.map_or(0x5000, |x| x - at));
+        }
+    }
 }
 
 fn ordered_scratch_addresses(addresses: &[u64]) -> std::borrow::Cow<'_, [u64]> {
@@ -2464,7 +2562,16 @@ fn ordered_scratch_addresses(addresses: &[u64]) -> std::borrow::Cow<'_, [u64]> {
     std::borrow::Cow::Owned(sorted)
 }
 
-fn scratch_range(sorted: &[u64], at: u64, left: u64) -> u64 {
+fn scratch_range(sorted: &[u64], at: u64, left: u64, index: usize) -> u64 {
+    // Descriptors usually arrive in address order. Only use the neighbour
+    // when the sorted position matches and it ends this run of equal starts.
+    if sorted.get(index) == Some(&at) {
+        match sorted.get(index + 1) {
+            None => return left,
+            Some(&next) if next > at => return (next - at).min(left),
+            _ => {}
+        }
+    }
     let after = sorted.partition_point(|&address| address <= at);
     sorted.get(after).map_or(left, |&next| (next - at).min(left))
 }
@@ -2474,10 +2581,14 @@ fn scratch_range(sorted: &[u64], at: u64, left: u64) -> u64 {
 /// then the info type). Asks of another type are counted and not answered (the first of each
 /// type said once).
 fn post_asks(d: u64) -> Vec<u64> {
-    let (Some(n), Some(at)) = (read::<u32>(d + 0x30), read::<u64>(d + 0x38)) else { return Vec::new() };
+    let Some(n) = read::<u32>(d + 0x30).filter(|&n| n != 0) else { return Vec::new() };
+    let Some(at) = read::<u64>(d + 0x38).filter(|&at| at != 0) else { return Vec::new() };
     let mut asks = Vec::new();
     for p in 0..u64::from(n.min(16)) {
-        let (Some(dest), Some(kind)) = (read::<u64>(at + p * 16), read::<u32>(at + p * 16 + 8)) else { continue };
+        // Read exactly the destination and type together, excluding the four padding bytes.
+        let Some(entry) = at.checked_add(p * 16) else { break };
+        let Some([lo, hi, kind]) = read::<[u32; 3]>(entry) else { continue };
+        let dest = u64::from(lo) | (u64::from(hi) << 32);
         if dest == 0 {
             continue;
         }
@@ -2500,6 +2611,31 @@ fn post_asks(d: u64) -> Vec<u64> {
         }
     }
     asks
+}
+
+#[test]
+fn post_asks_preserve_request_order_stride_and_limit() {
+    let mut desc = [0u8; 80];
+    let mut entries = [0xffu8; 1 + 17 * 16];
+    let at = entries[1..].as_ptr() as u64;
+    desc[0x38..0x40].copy_from_slice(&at.to_le_bytes());
+    let d = desc.as_ptr() as u64;
+    assert!(post_asks(d).is_empty());
+
+    let kind = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE.0 as u32;
+    let mut expected = Vec::new();
+    for (i, entry) in entries[1..].chunks_exact_mut(16).enumerate() {
+        let dest = if i == 3 { 0 } else { 0x1234_5678_0000_0000u64 + i as u64 * 8 };
+        entry[..8].copy_from_slice(&dest.to_le_bytes());
+        entry[8..12].copy_from_slice(&kind.to_le_bytes());
+        if i < 16 && dest != 0 {
+            expected.push(dest);
+        }
+    }
+    desc[0x30..0x34].copy_from_slice(&17u32.to_le_bytes());
+    assert_eq!(post_asks(desc.as_ptr() as u64), expected);
+    desc[0x38..0x40].fill(0);
+    assert!(post_asks(desc.as_ptr() as u64).is_empty());
 }
 
 /// Answers compacted-size requests on the same submission without recording a BVH build.
@@ -2612,7 +2748,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     // The compacted size when this copy compacts, read once (the card writes it), and the
     // bytes the copy needs: the map is not held over the title's arena entries ([`placed`]).
     let dedicated = own_buffers();
-    let sized = map_read().as_ref().and_then(|m| m.get(&source)).map(|from| {
+    let sized = map_read().as_ref().and_then(|m| {
+        let from = m.get(&source)?;
         let compact = (mode == COMPACT)
             .then(|| {
                 if !from.compactable {
@@ -2629,9 +2766,16 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 n
             })
             .flatten();
-        (compact, compact.unwrap_or(from.size), from.top, from.gpu)
+        let dest_fits = from.range.as_ref().is_some_and(|f| {
+            m.get(&dest)
+                .is_some_and(|d| d.top == from.top && d.range.as_ref().is_some_and(|r| r.len >= f.len))
+        });
+        let need_range = (!dest_fits)
+            .then(|| from.range.as_ref().map(|f| (f.len, f.triangles, f.array)))
+            .flatten();
+        Some((compact, compact.unwrap_or(from.size), from.top, from.gpu, need_range))
     });
-    let Some((compact, size, source_top, source_gpu)) = sized else {
+    let Some((compact, size, source_top, source_gpu, need_range)) = sized else {
         C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
         map().as_mut().and_then(|m| gone(m, dest));
         return;
@@ -2650,67 +2794,97 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             (lease.resource.clone(), lease.gpu, None, Some(lease))
         }
     };
+    // Allocate the positions pool range outside `rt::MAP` so sparse heap
+    // creation (`CreateHeap`) never stalls `rt::released` or `larp-list-*`.
+    let mut prealloc_range = need_range.and_then(|(len, triangles, array)| allocate(len, triangles, array));
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
-        let mut locked = map();
-        let m = locked.get_or_insert_with(BTreeMap::new);
-        let Some(from) = m.get(&source) else {
-            C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
-            gone(m, dest);
-            return;
-        };
-        let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
-        let (build_flags, geom_sig) = (from.build_flags, from.geom_sig);
-        // A compacted structure takes updates as its source did (D3D12 keeps in it what an
-        // update needs while ALLOW_UPDATE is set, and an update's output needs its input's
-        // bytes: the title updates it in place, in the range of the compacted size) and is not
-        // compacted again; a clone keeps the source's flags and compacted size.
-        let (updatable, compactable, compacted, updated) = match compact {
-            Some(_) => (from.updatable, false, None, None),
-            None => (from.updatable, from.compactable, from.compacted.clone(), from.updated.clone()),
-        };
-        if let Some(n) = compact {
-            C[C_COMPACTED].fetch_add(1, Ordering::Relaxed);
-            C[C_COMPACTED_FROM].fetch_add(from.size, Ordering::Relaxed);
-            C[C_COMPACTED_TO].fetch_add(n, Ordering::Relaxed);
-        }
-        let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
-        let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
         let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
-            gone(m, dest);
+            map().as_mut().and_then(|m| gone(m, dest));
             return;
         };
-        // Sizing and recording take separate map locks. Never use a replacement
-        // source with a destination sized for the previous structure.
-        if from.gpu != source_gpu
-            || from.top != source_top
-            || compact.unwrap_or(from.size) != size
-            || (compact.is_some()
-                && (!from.compactable
-                    || clone_refit(dedicated, from.compactable, from.build_flags)
-                    || from.compacted_size() != compact))
-        {
-            gone(m, dest);
-            return;
-        }
-        for held in from.lease.iter().chain(lease.iter()) {
+        let prepared = {
+            let mut locked = map();
+            let m = locked.get_or_insert_with(BTreeMap::new);
+            let Some(from) = m.get(&source) else {
+                C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
+                gone(m, dest);
+                return;
+            };
+            let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
+            let (build_flags, geom_sig) = (from.build_flags, from.geom_sig);
+            let (updatable, compactable, compacted, updated) = match compact {
+                Some(_) => (from.updatable, false, None, None),
+                None => (from.updatable, from.compactable, from.compacted.clone(), from.updated.clone()),
+            };
+            let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
+            let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
+            let from_lease = from.lease.clone();
+            let from_size = from.size;
+            // Sizing and recording take separate map locks. Never use a replacement
+            // source with a destination sized for the previous structure.
+            if from_gpu != source_gpu
+                || top != source_top
+                || compact.unwrap_or(from_size) != size
+                || (compact.is_some()
+                    && (!from.compactable
+                        || clone_refit(dedicated, from.compactable, from.build_flags)
+                        || from.compacted_size() != compact))
+            {
+                gone(m, dest);
+                return;
+            }
+            // The copy's positions: the destination's own range again where it holds them, else
+            // our pre-allocated range (already allocated outside `rt::MAP`).
+            let fits = |s: &Structure| s.range.as_ref().zip(from_range.as_ref()).is_some_and(|(d, f)| d.len >= f.len);
+            let range = from_range.as_ref().and_then(|f| {
+                let own = m.get(&dest).filter(|s| s.top == top && fits(s)).and_then(|s| s.range.clone());
+                own.or_else(|| prealloc_range.take().filter(|r| r.len >= f.len && r.array == f.array))
+            });
+            if top && from_range.is_some() && range.is_none() {
+                // No room for the instance array: no host structure.
+                gone(m, dest);
+                return;
+            }
+            if let Some(n) = compact {
+                C[C_COMPACTED].fetch_add(1, Ordering::Relaxed);
+                C[C_COMPACTED_FROM].fetch_add(from_size, Ordering::Relaxed);
+                C[C_COMPACTED_TO].fetch_add(n, Ordering::Relaxed);
+            }
+            let publish = (dedicated && top).then(|| (resource.clone(), span.clone(), holds.clone()));
+            put(
+                m,
+                dest,
+                Structure {
+                    resource: resource.clone(),
+                    gpu,
+                    size,
+                    lease: lease.clone(),
+                    span: span.clone(),
+                    top,
+                    updatable,
+                    build_flags,
+                    geom_sig,
+                    holds: holds.clone(),
+                    range: range.clone(),
+                    ranges: ranges.clone(),
+                    compactable,
+                    compacted,
+                    updated,
+                },
+            );
+            (from_gpu, top, holds, build_flags, compactable, from_resource, from_span, from_range, ranges, from_lease, range, publish)
+        };
+        // Drop any unused pre-allocated range outside `rt::MAP`.
+        drop(prealloc_range);
+        let (from_gpu, top, holds, build_flags, compactable, from_resource, from_span, from_range, ranges, from_lease, range, publish) = prepared;
+        let _ = top;
+        for held in from_lease.iter().chain(lease.iter()) {
             l.hold(Box::new(held.clone()));
-        }
-        // The copy's positions: the destination's own range again where it holds them, else a
-        // new one.
-        let fits = |s: &Structure| s.range.as_ref().zip(from_range.as_ref()).is_some_and(|(d, f)| d.len >= f.len);
-        let range = from_range.as_ref().and_then(|f| {
-            let own = m.get(&dest).filter(|s| s.top == top && fits(s)).and_then(|s| s.range.clone());
-            own.or_else(|| allocate(f.len, f.triangles, f.array))
-        });
-        if top && from_range.is_some() && range.is_none() {
-            // No room for the instance array: no host structure.
-            gone(m, dest);
-            return;
         }
         let how = if compact.is_some() {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT
         } else {
-            if mode == COMPACT && clone_refit(dedicated, from.compactable, from.build_flags) {
+            if mode == COMPACT && clone_refit(dedicated, compactable, build_flags) {
                 static FIRST: std::sync::Once = std::sync::Once::new();
                 FIRST.call_once(|| {
                     tracing::info!(size, "macOS ray tracing: cloning refitted structure with stale compaction size");
@@ -2741,11 +2915,11 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             let copies = &ready.copies;
             copies.copy.bind(l);
             let quads = (f.len / 16) as u32;
-            let groups = quads.div_ceil(64).clamp(1, MOST_GROUPS);
+            let groups = quads.div_ceil(256).clamp(1, MOST_GROUPS);
             // SAFETY: an open list; the pool lives as long as the process, both ranges while
             // the list holds them.
             unsafe {
-                let constants = [f.at as u32, r.at as u32, quads, groups * 64];
+                let constants = [f.at as u32, r.at as u32, quads, groups * 256];
                 l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                 l.list.SetComputeRootUnorderedAccessView(1, copies.gpu);
                 l.list.Dispatch(groups, 1, 1);
@@ -2766,40 +2940,14 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         l.keep(&resource);
         keep_span(l, &from_span);
         keep_span(l, &span);
-        // As on a build, the title can release both names before this
-        // command list finishes. Pin the referenced BLAS and position
-        // ranges on the list independently of the destination map entry.
-        let publish = (dedicated && top).then(|| {
+        if publish.is_some() {
             if let Some(h) = &holds {
                 keep_holds(l, h);
             }
             if let Some(r) = &ranges {
                 l.hold(Box::new(r.clone()));
             }
-            (resource.clone(), span.clone(), holds.clone())
-        });
-        put(
-            m,
-            dest,
-            Structure {
-                resource,
-                gpu,
-                size,
-                lease,
-                span,
-                top,
-                updatable,
-                build_flags,
-                geom_sig,
-                holds,
-                range,
-                ranges,
-                compactable,
-                compacted,
-                updated,
-            },
-        );
-        drop(locked);
+        }
         if let Some((resource, span, holds)) = publish {
             // Unlike the title address, a dedicated copy's GPU address
             // can change. Refresh heap views after its submission lands.
@@ -2843,6 +2991,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         flags,
         count,
         geometries: Vec::new(),
+        geom_res: Vec::new(),
         decodes: Vec::new(),
         positions: Vec::new(),
         transforms: Vec::new(),
@@ -2890,7 +3039,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     let mut copies = Vec::new();
     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
         match geometry(at + i * 56, &mut copies) {
-            Ok((g, decode, positions, transform, seen)) => {
+            Ok((g, res, decode, positions, transform, seen)) => {
                 if let Some((source, triangles, swap, ib_bytes)) = decode {
                     job.decodes.push((job.geometries.len(), source, triangles, swap, ib_bytes));
                 }
@@ -2903,6 +3052,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
                     job.transforms.push((job.geometries.len(), at, bytes));
                 }
                 job.geometries.push(g);
+                job.geom_res.push(res);
                 #[cfg(feature = "diagnostics")]
                 job.sources.push(seen);
                 #[cfg(not(feature = "diagnostics"))]
@@ -3294,6 +3444,7 @@ fn geometry(
 ) -> Result<
     (
         D3D12_RAYTRACING_GEOMETRY_DESC,
+        [usize; 2],
         Option<((u64, u64), u32, bool, u32)>,
         Option<((u64, u64), u32)>,
         Option<(u64, [u32; 12])>,
@@ -3304,14 +3455,15 @@ fn geometry(
     let Described { mut desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap } =
         describe(g, 0)?;
     let comp = component(vertex_format).ok_or(Refusal::VertexFormat)?;
-    let mut copy_of = |at: u64, len: u64| -> Result<u64, Refusal> {
+    let mut copy_of = |at: u64, len: u64| -> Result<(u64, usize), Refusal> {
         let c = crate::shadow::find(at, len).ok_or(Refusal::NoCopy)?;
         if c.left(at) < len {
             return Err(Refusal::NoCopy);
         }
         let gpu = c.gpu(at);
+        let res = c.buffer.as_raw() as usize;
         copies.push((c, at, len));
-        Ok(gpu)
+        Ok((gpu, res))
     };
     // The title's bytes now: it wrote them before the call and does not again while the
     // record is in use ([`Job::transforms`]).
@@ -3324,9 +3476,9 @@ fn geometry(
     // the vertex buffer, is read with the vertices from the same host copy.
     let quantised = vertex_format == 16;
     let mut positions = None;
-    let vertex_gpu = if vertices > 0 {
+    let (vertex_gpu, vb_res) = if vertices > 0 {
         let len = u64::from(vertices - 1) * stride + vertex_bytes(vertex_format);
-        let gpu = if quantised {
+        let (gpu, res) = if quantised {
             let header = vb.checked_sub(HEADER).ok_or(Refusal::Header)?;
             // Readable title memory: a page that is not reads as zeros in a
             // copy. A piece's address is not memory: its system copy is
@@ -3334,7 +3486,8 @@ fn geometry(
             // buffer's piece is counted.
             crate::pieces::header(header, vb);
             read::<[u32; 8]>(crate::pieces::readable(header, HEADER, crate::pieces::Reader::Header)).ok_or(Refusal::Header)?;
-            copy_of(header, HEADER + len)? + HEADER
+            let (hgpu, hres) = copy_of(header, HEADER + len)?;
+            (hgpu + HEADER, hres)
         } else {
             copy_of(vb, len)?
         };
@@ -3345,22 +3498,22 @@ fn geometry(
             let header = gpu - HEADER;
             // (the decoded buffer's address is set when it is made)
             positions = Some(((header & !15, header & 15), stride as u32));
-            0
+            (0, 0)
         } else {
-            gpu
+            (gpu, res)
         }
     } else {
-        0
+        (0, 0)
     };
-    let (index_gpu, decode) = match index_format {
-        0 => (0, None),
+    let (index_gpu, ib_res, decode) = match index_format {
+        0 => (0, 0, None),
         57 | 42 => {
             let size = if index_format == 57 { 2 } else { 4 };
-            let gpu = copy_of(ib, u64::from(indices) * size)?;
+            let (gpu, res) = copy_of(ib, u64::from(indices) * size)?;
             if gpu % size != 0 {
                 return Err(Refusal::Alignment);
             }
-            (gpu, None)
+            (gpu, res, None)
         }
         // 53 ([`describe`] takes no other)
         _ => {
@@ -3372,12 +3525,12 @@ fn geometry(
                 .ok()
                 .filter(|&n| n <= u32::MAX - 16)
                 .ok_or(Refusal::Unreadable)?;
-            let gpu = copy_of(ib, len)?;
+            let (gpu, _res) = copy_of(ib, len)?;
             if gpu % 4 != 0 {
                 return Err(Refusal::Alignment);
             }
             // (the decoded buffer's address is set when it is made)
-            (0, Some(((gpu & !15, gpu & 15), indices / 3, swap, ib_bytes)))
+            (0, 0, Some(((gpu & !15, gpu & 15), indices / 3, swap, ib_bytes)))
         }
     };
     // SAFETY: triangle descriptions (`describe` makes only those).
@@ -3401,18 +3554,16 @@ fn geometry(
     };
     #[cfg(not(feature = "diagnostics"))]
     let seen = ();
-    Ok((desc, decode, positions, transform_bytes, seen))
+    Ok((desc, [vb_res, ib_res], decode, positions, transform_bytes, seen))
 }
 
 /// Puts the jobs' transforms ([`Job::transforms`]) in `l`'s upload memory, 48 bytes each (on
-/// 16 bytes, as D3D12 asks), and points their geometries' `Transform3x4` there. Without
-/// upload memory the jobs that have transforms are taken out (counted: no buffer) and their
-/// structures lose any host structure. In diagnostics builds the title's bytes are read again when the list is submitted, where the mirror read
-/// them before, and compared ([`transforms_checked`]).
-fn place_transforms(l: &HostList, jobs: &mut Vec<Job>) {
+/// 16 bytes, as D3D12 asks), and points their geometries' `Transform3x4` there. Returns the
+/// shared base GPU address of the upload slice (`0` when no transforms were placed).
+fn place_transforms(l: &HostList, jobs: &mut Vec<Job>) -> u64 {
     let n: usize = jobs.iter().map(|j| j.transforms.len()).sum();
     if n == 0 {
-        return;
+        return 0;
     }
     let Some((gpu, data)) = l.scratch(48 * n as u64) else {
         C[C_NO_MEMORY].fetch_add(1, Ordering::Relaxed);
@@ -3424,7 +3575,7 @@ fn place_transforms(l: &HostList, jobs: &mut Vec<Job>) {
             m.as_mut().and_then(|m| gone(m, j.dest));
             false
         });
-        return;
+        return 0;
     };
     let mut at = 0u64;
     for job in jobs.iter_mut() {
@@ -3443,6 +3594,7 @@ fn place_transforms(l: &HostList, jobs: &mut Vec<Job>) {
             jobs.iter().flat_map(|j| j.transforms.iter().map(|&(_, at, bytes)| (at, bytes))).collect();
         l.defer_host(move || transforms_checked(&kept));
     }
+    gpu
 }
 
 /// The transforms' check (diagnostics builds), at the
@@ -3587,7 +3739,7 @@ mod indexed_table_tests {
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
-    place_transforms(l, &mut jobs);
+    let tf_base = place_transforms(l, &mut jobs);
     if jobs.is_empty() {
         return false;
     }
@@ -3613,6 +3765,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             l.list.ResourceBarrier(&[resource_uav_barrier(&out)]);
             out.GetGPUVirtualAddress()
         };
+        let decoded_res = out.as_raw() as usize;
         let mut at = 0u64;
         if jobs.iter().any(|j| !j.decodes.is_empty()) {
             ready.decode.bind(l);
@@ -3629,6 +3782,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
                     job.geometries[g].Anonymous.Triangles.IndexBuffer = base + at;
                 }
+                job.geom_res[g][1] = decoded_res;
                 at += decoded_indices(triangles);
                 C[C_DECODED].fetch_add(1, Ordering::Relaxed);
             }
@@ -3647,6 +3801,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
                     job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = base + at;
                 }
+                job.geom_res[g][0] = decoded_res;
                 at += (u64::from(vertices) * 12).next_multiple_of(256);
                 C[C_POSITIONS].fetch_add(1, Ordering::Relaxed);
                 C[C_POSITION_VERTICES].fetch_add(u64::from(vertices), Ordering::Relaxed);
@@ -3792,6 +3947,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     s.lease.clone(),
                     s.build_flags,
                     s.geom_sig,
+                    s.range.clone(),
                 )
             });
             let mut flags = job.flags;
@@ -3817,6 +3973,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let info = job.info;
             // Keep the driver allocation outside the structure map's write lock.
             let post_for_job = compaction_buffer(&post, flags, || post_build(max_slots));
+            let mapped_range = mapped.as_ref().and_then(|s| Some((s.4, s.8.clone()?)));
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
             // structure the same bytes; an update is in place there. A rehydrate's (a prebuilt
@@ -3836,14 +3993,32 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                         .map(|l| (l.resource.clone(), l.gpu, Some(Arc::new(l)))),
                 },
             };
-            let mut m = map();
-            let m = m.get_or_insert_with(BTreeMap::new);
+            // Pre-allocate the bottom-level positions range outside `rt::MAP` so
+            // sparse heap creation (`CreateHeap`) never blocks `rt::released` or
+            // `larp-list-*` readers.
+            let copy_shape = (!job.top).then(|| copy_len(&job.geometries));
+            let mut prealloc_range = match (&placed, copy_shape) {
+                (Some((_, gpu, _)), Some((len, triangles))) if triangles > 0 => {
+                    let has_own = mapped_range
+                        .as_ref()
+                        .is_some_and(|(mgpu, r)| *mgpu == *gpu && r.len >= len);
+                    if has_own { None } else { allocate(len, triangles, false) }
+                }
+                _ => None,
+            };
+            {
+            let mut locked = map();
+            let m = locked.get_or_insert_with(BTreeMap::new);
             let Some((resource, gpu, lease)) = placed else {
                 gone(m, job.dest);
+                drop(locked);
+                drop(prealloc_range);
                 continue;
             };
             if updating && !m.get(&job.dest).is_some_and(|s| s.gpu == gpu && s.top == job.top && s.updatable) {
                 gone(m, job.dest);
+                drop(locked);
+                drop(prealloc_range);
                 continue;
             }
             // In a reserved block the build writes only bytes its span was taken for at the call
@@ -3856,6 +4031,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 if writes > *spanned {
                     C[C_LARGER].fetch_add(1, Ordering::Relaxed);
                     gone(m, job.dest);
+                    drop(locked);
+                    drop(prealloc_range);
                     continue;
                 }
             }
@@ -3866,6 +4043,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 Some((_, range)) if need > range => {
                     C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
                     gone(m, job.dest);
+                    drop(locked);
+                    drop(prealloc_range);
                     continue;
                 }
                 Some((at, _)) => Ok(at),
@@ -3901,14 +4080,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 l.hold(Box::new(r.clone()));
             }
             // A bottom level's copy: in its own range again where its structure is built in
-            // place (an update always is) and the range is large enough, else in a new one. A
-            // top level built before keeps the range it was built with, so a structure built
-            // in place whose copy moved is read through its old copy until the next top-level
-            // build: positions of before, bounded by that copy's own counts.
+            // place (an update always is) and the range is large enough, else our pre-allocated
+            // range (allocated outside `rt::MAP`).
             let range = if job.top {
                 job.array.clone()
             } else {
-                let (len, triangles) = copy_len(&job.geometries);
+                let (len, triangles) = copy_shape.unwrap_or((0, 0));
                 let own = m
                     .get(&job.dest)
                     .filter(|s| s.gpu == gpu)
@@ -3920,7 +4097,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     POS[X_IN_PLACE].fetch_add(1, Ordering::Relaxed);
                     Some(own)
                 } else {
-                    allocate(len, triangles, false)
+                    prealloc_range.take()
                 };
                 if let Some(r) = &range {
                     writes.push((k, r.clone()));
@@ -3979,6 +4156,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 k,
                 at,
             ));
+            }
+            // Drop any unused pre-allocated range outside `rt::MAP`.
+            drop(prealloc_range);
             let counter = match (rehydrate, job.top, updating) {
                 (true, ..) => C_REHYDRATES,
                 (_, true, _) => C_TOPS,
@@ -4077,7 +4257,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     l.used_pipeline_static("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
-        write_copies(&ready.copies, l, &jobs, &writes);
+        write_copies(&ready.copies, l, &jobs, &writes, tf_base);
         passes = true;
     }
     crate::cardzones::own(l, "layer: ray-tracing structure builds");
@@ -4247,9 +4427,9 @@ mod build_batch_tests {
     fn scratch_ranges_follow_address_order_and_ignore_duplicate_starts() {
         let inputs = [0x5000, 0x1000, 0, 0x1100, 0x1000];
         let sorted = ordered_scratch_addresses(&inputs);
-        assert_eq!(scratch_range(&sorted, 0x1000, 0x1000), 0x100);
-        assert_eq!(scratch_range(&sorted, 0x1100, 0x200), 0x200);
-        assert_eq!(scratch_range(&sorted, 0x5000, 0x800), 0x800);
+        assert_eq!(scratch_range(&sorted, 0x1000, 0x1000, 1), 0x100);
+        assert_eq!(scratch_range(&sorted, 0x1100, 0x200, 3), 0x200);
+        assert_eq!(scratch_range(&sorted, 0x5000, 0x800, 0), 0x800);
         assert_eq!(inputs[0], 0x5000);
         assert!(matches!(ordered_scratch_addresses(&sorted), std::borrow::Cow::Borrowed(_)));
     }
@@ -4452,18 +4632,61 @@ fn instance_array(job: &Job) -> Option<Arc<Range>> {
     made
 }
 
-/// Records [`TRIANGLES`] for each bottom level of `writes` (its job in `jobs`, its range):
-/// one dispatch a geometry, from the geometry descriptions as the build takes them (the
-/// decoded indices and positions in place of the console's formats).
-fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, Arc<Range>)]) {
+/// Maximum byte span inside a shared `vb`/`ib`/`tf` buffer for [`TRIANGLES_BATCH`],
+/// leaving ample headroom below 4 GiB for `vbias + stride * vertices`.
+const MAX_BATCH_SPAN: u64 = 0x4000_0000;
+
+/// Per-second macOS rate-log counters for `write_copies`:
+/// `[batch_dispatches, batched_geos, single_dispatches]`.
+static MAC_POS_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Swaps and returns `[batch_dispatches, batched_geos, single_dispatches]`.
+pub(crate) fn take_mac_pos_stats() -> [u64; 3] {
+    MAC_POS_STATS.each_ref().map(|c| c.swap(0, Ordering::Relaxed))
+}
+
+#[derive(Clone, Copy)]
+struct CopyItem {
+    triangles: u32,
+    first: u32,
+    geometry: u32,
+    geometries: u32,
+    format: u32,
+    stride: u32,
+    vertices: u32,
+    vb: u64,
+    index_size: u32,
+    ib: u64,
+    tf: u64,
+    out_base: u32,
+    vb_res: usize,
+    ib_res: usize,
+}
+
+impl CopyItem {
+    fn ib_key(&self) -> usize {
+        if self.index_size != 0 && self.ib != 0 { self.ib_res } else { 0 }
+    }
+
+    fn groups(&self) -> u32 {
+        self.triangles.div_ceil(256).max(1)
+    }
+}
+
+/// Records [`TRIANGLES_BATCH`] / [`TRIANGLES`] / [`TRIANGLES_F32_U16`] for each bottom level
+/// of `writes` (its job in `jobs`, its range), mega-batching geometries that share underlying
+/// `(vb, ib)` buffers into single dispatches to eliminate per-geometry UAV barrier stalls on
+/// `copies._pool`.
+fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, Arc<Range>)], tf_base: u64) {
     l.used_pipeline_static("[layer: position copies]");
     crate::cardzones::own(l, "layer: position copies for the builds");
-    copies.triangles.bind(l);
-    let align = |a: u64| (a & !15, (a & 15) as u32);
-    let mut previous_views = None;
+    let total_geos: usize = writes.iter().map(|(k, _)| jobs[*k].geometries.len()).sum();
+    let mut batchable: Vec<CopyItem> = Vec::with_capacity(total_geos);
+    let mut singles: Vec<CopyItem> = Vec::new();
     for (k, range) in writes {
         let job = &jobs[*k];
         let geometries = job.geometries.len() as u32;
+        let out_base = range.at as u32;
         let mut first = 0u32;
         for (g, d) in job.geometries.iter().enumerate() {
             let triangles = triangles_of(d);
@@ -4474,56 +4697,213 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
                 DXGI_FORMAT_R32_UINT => 4,
                 _ => 0,
             };
-            // (a view nothing reads, where a geometry has no such buffer: the vertices', or the
-            // pool's)
-            let any = if t.VertexBuffer.StartAddress != 0 { t.VertexBuffer.StartAddress } else { copies.gpu };
-            let (vb, vbias) = align(any);
-            let (ib, ibias) = align(if index_size != 0 && t.IndexBuffer != 0 { t.IndexBuffer } else { any });
-            let (tf, tbias) = align(if t.Transform3x4 != 0 { t.Transform3x4 } else { any });
-            let groups = triangles.div_ceil(64).clamp(1, MOST_GROUPS);
-            let constants = [
+            let [vb_res, ib_res] = job.geom_res.get(g).copied().unwrap_or([0, 0]);
+            let item = CopyItem {
                 triangles,
                 first,
-                g as u32,
+                geometry: g as u32,
                 geometries,
-                t.VertexFormat.0 as u32,
-                t.VertexBuffer.StrideInBytes as u32,
-                t.VertexCount,
-                vbias,
+                format: t.VertexFormat.0 as u32,
+                stride: t.VertexBuffer.StrideInBytes as u32,
+                vertices: t.VertexCount,
+                vb: t.VertexBuffer.StartAddress,
                 index_size,
-                ibias,
-                u32::from(t.Transform3x4 != 0),
-                tbias,
-                groups * 64,
-                0,
-                0,
-                0,
-            ];
-            let output = copies.gpu + range.at;
-            let [bind_vb, bind_ib, bind_tf, bind_out] = changed_position_views(&mut previous_views, [vb, ib, tf, output]);
-            // SAFETY: an open list; the inputs live while the list holds them (their copies, the
-            // call's decode buffer), the pool as long as the process.
-            unsafe {
-                l.list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
-                if bind_vb {
-                    l.list.SetComputeRootShaderResourceView(1, vb);
-                }
-                if bind_ib {
-                    l.list.SetComputeRootShaderResourceView(2, ib);
-                }
-                if bind_tf {
-                    l.list.SetComputeRootShaderResourceView(3, tf);
-                }
-                if bind_out {
-                    l.list.SetComputeRootUnorderedAccessView(4, output);
-                }
-                l.list.Dispatch(groups, 1, 1);
+                ib: t.IndexBuffer,
+                tf: t.Transform3x4,
+                out_base,
+                vb_res,
+                ib_res,
+            };
+            let tf_ok = item.tf == 0
+                || (tf_base != 0 && item.tf >= tf_base && item.tf - tf_base <= MAX_BATCH_SPAN);
+            let ib_ok = item.index_size == 0 || (item.ib_res != 0 && item.ib != 0);
+            if item.vb_res != 0 && item.vb != 0 && ib_ok && tf_ok && item.groups() <= MOST_GROUPS {
+                batchable.push(item);
+            } else {
+                singles.push(item);
             }
             first += triangles;
         }
         l.hold(Box::new(range.clone()));
         POS[X_WRITTEN].fetch_add(1, Ordering::Relaxed);
         POS[X_TRIANGLES].fetch_add(u64::from(first), Ordering::Relaxed);
+    }
+
+    batchable.sort_unstable_by_key(|it| (it.vb_res, it.ib_key(), it.vb));
+    let mut batch_bound = false;
+    let mut i = 0usize;
+    while i < batchable.len() {
+        let key_vb = batchable[i].vb_res;
+        let key_ib = batchable[i].ib_key();
+        let mut vb_min = batchable[i].vb;
+        let mut vb_max = batchable[i].vb;
+        let mut ib_min = batchable[i].ib;
+        let mut ib_max = batchable[i].ib;
+        let mut groups = batchable[i].groups();
+        let mut any_tf = batchable[i].tf != 0;
+        let mut end = i + 1;
+        while end < batchable.len() {
+            let next = &batchable[end];
+            if next.vb_res != key_vb || next.ib_key() != key_ib {
+                break;
+            }
+            let ng = next.groups();
+            if groups + ng > MOST_GROUPS {
+                break;
+            }
+            let n_vb_min = vb_min.min(next.vb);
+            let n_vb_max = vb_max.max(next.vb);
+            if n_vb_max - (n_vb_min & !15) > MAX_BATCH_SPAN {
+                break;
+            }
+            if key_ib != 0 {
+                let n_ib_min = ib_min.min(next.ib);
+                let n_ib_max = ib_max.max(next.ib);
+                if n_ib_max - (n_ib_min & !15) > MAX_BATCH_SPAN {
+                    break;
+                }
+                ib_min = n_ib_min;
+                ib_max = n_ib_max;
+            }
+            vb_min = n_vb_min;
+            vb_max = n_vb_max;
+            groups += ng;
+            any_tf |= next.tf != 0;
+            end += 1;
+        }
+        let run = &batchable[i..end];
+        if run.len() == 1 {
+            singles.push(run[0]);
+            i = end;
+            continue;
+        }
+        let desc_offset = (8usize * groups as usize).next_multiple_of(16);
+        let meta_bytes = (desc_offset + 64 * run.len()) as u64;
+        let Some((meta_gpu, meta_ptr)) = l.scratch(meta_bytes) else {
+            singles.extend_from_slice(run);
+            i = end;
+            continue;
+        };
+        let vb_base = vb_min & !15;
+        let ib_base = if key_ib != 0 { ib_min & !15 } else { vb_base };
+        let tf_srv = if any_tf { tf_base } else { vb_base };
+        // SAFETY: `meta_ptr` maps `meta_bytes` of 256-byte-aligned upload memory
+        // owned by `l` until reset; `gm_cursor` writes `8 * groups` bytes before
+        // `desc_offset`, and each `GeoDesc` writes 64 bytes within `meta_bytes`.
+        unsafe {
+            let gm_out = meta_ptr.cast::<u32>();
+            let mut gm_idx = 0usize;
+            for (geo_idx, item) in run.iter().enumerate() {
+                let ng = item.groups();
+                for lg in 0..ng {
+                    gm_out.add(gm_idx).write(geo_idx as u32);
+                    gm_out.add(gm_idx + 1).write(lg);
+                    gm_idx += 2;
+                }
+                let desc = [
+                    item.triangles,
+                    item.first,
+                    item.geometry,
+                    item.geometries,
+                    item.format,
+                    item.stride,
+                    item.vertices,
+                    (item.vb - vb_base) as u32,
+                    item.index_size,
+                    if key_ib != 0 { (item.ib - ib_base) as u32 } else { 0 },
+                    u32::from(item.tf != 0),
+                    if item.tf != 0 { (item.tf - tf_base) as u32 } else { 0 },
+                    item.out_base,
+                    0,
+                    0,
+                    0,
+                ];
+                let d_out = meta_ptr.add(desc_offset + 64 * geo_idx).cast::<u32>();
+                std::ptr::copy_nonoverlapping(desc.as_ptr(), d_out, 16);
+            }
+            if !batch_bound {
+                copies.triangles_batch.bind(l);
+                l.list.SetComputeRootUnorderedAccessView(5, copies.gpu);
+                batch_bound = true;
+            }
+            let constants = [desc_offset as u32, groups];
+            l.list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+            l.list.SetComputeRootShaderResourceView(1, vb_base);
+            l.list.SetComputeRootShaderResourceView(2, ib_base);
+            l.list.SetComputeRootShaderResourceView(3, tf_srv);
+            l.list.SetComputeRootShaderResourceView(4, meta_gpu);
+            l.list.Dispatch(groups, 1, 1);
+        }
+        MAC_POS_STATS[0].fetch_add(1, Ordering::Relaxed);
+        MAC_POS_STATS[1].fetch_add(run.len() as u64, Ordering::Relaxed);
+        i = end;
+    }
+
+    if singles.is_empty() {
+        return;
+    }
+    // Bind the shared root signature once; switch only the PSO between the
+    // specialized `R32G32B32_FLOAT` + `R16_UINT` fast path and the generic path
+    // so root descriptors stay intact. Bind `copies.gpu` once at u0 and pass
+    // `range.at` as a root constant (`out_base`).
+    // SAFETY: an open list; the root signature lives as long as the process.
+    unsafe { l.list.SetComputeRootSignature(&copies.triangles.root) };
+    let align = |a: u64| (a & !15, (a & 15) as u32);
+    let mut previous_views = None;
+    let mut current_fast: Option<bool> = None;
+    for item in &singles {
+        let fast = item.format == DXGI_FORMAT_R32G32B32_FLOAT.0 as u32 && item.index_size == 2 && item.ib != 0;
+        if current_fast != Some(fast) {
+            let pso = if fast { &copies.triangles_f32_u16 } else { &copies.triangles.pso };
+            // SAFETY: an open list; both PSOs share `copies.triangles.root`.
+            unsafe { l.list.SetPipelineState(pso) };
+            current_fast = Some(fast);
+        }
+        // (a view nothing reads, where a geometry has no such buffer: the vertices', or the
+        // pool's)
+        let any = if item.vb != 0 { item.vb } else { copies.gpu };
+        let (vb, vbias) = align(any);
+        let (ib, ibias) = align(if item.index_size != 0 && item.ib != 0 { item.ib } else { any });
+        let (tf, tbias) = align(if item.tf != 0 { item.tf } else { any });
+        let groups = item.triangles.div_ceil(256).clamp(1, MOST_GROUPS);
+        let constants = [
+            item.triangles,
+            item.first,
+            item.geometry,
+            item.geometries,
+            item.format,
+            item.stride,
+            item.vertices,
+            vbias,
+            item.index_size,
+            ibias,
+            u32::from(item.tf != 0),
+            tbias,
+            groups * 256,
+            item.out_base,
+            0,
+            0,
+        ];
+        let [bind_vb, bind_ib, bind_tf, bind_out] = changed_position_views(&mut previous_views, [vb, ib, tf, copies.gpu]);
+        // SAFETY: an open list; the inputs live while the list holds them (their copies, the
+        // call's decode buffer), the pool as long as the process.
+        unsafe {
+            l.list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+            if bind_vb {
+                l.list.SetComputeRootShaderResourceView(1, vb);
+            }
+            if bind_ib {
+                l.list.SetComputeRootShaderResourceView(2, ib);
+            }
+            if bind_tf {
+                l.list.SetComputeRootShaderResourceView(3, tf);
+            }
+            if bind_out {
+                l.list.SetComputeRootUnorderedAccessView(4, copies.gpu);
+            }
+            l.list.Dispatch(groups, 1, 1);
+        }
+        MAC_POS_STATS[2].fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -4729,10 +5109,14 @@ const POSITIONS_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
 /// [`INSTANCES`]: the copies' offsets beside the table (t2), the instance array (u2).
 const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
+const TRIANGLES_BATCH_ROOT: RootShape = RootShape { constants: 2, srvs: 4, uavs: 1 };
 const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 
-/// One of our passes, `source` compiled for a root signature of `shape`.
-fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> Option<Pass> {
+/// `D3DCOMPILE_OPTIMIZATION_LEVEL3` (`1 << 15`).
+const D3DCOMPILE_OPT_LEVEL3: u32 = 1 << 15;
+
+/// Compiles `source` as `cs_5_1` and builds a compute PSO against `root`.
+fn pass_pso(device: &ID3D12Device, what: &str, source: &str, root: &ID3D12RootSignature) -> Option<ID3D12PipelineState> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -4745,7 +5129,7 @@ fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> O
             None,
             s!("main"),
             s!("cs_5_1"),
-            0,
+            D3DCOMPILE_OPT_LEVEL3,
             0,
             &mut code,
             Some(&mut errors),
@@ -4761,26 +5145,32 @@ fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> O
         return None;
     }
     let code = code?;
-    let mut params = vec![crate::host::root_param_constants(0, shape.constants)];
-    params.extend((0..shape.srvs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, r)));
-    params.extend((0..shape.uavs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, r)));
-    let root = crate::host::root_signature_from_params(device, &params).ok()?;
     // SAFETY: the blob's own bytes; the root signature outlives the call.
     let pso = unsafe {
         let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
         device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::transmute_copy(&root),
+            pRootSignature: std::mem::transmute_copy(root),
             CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
             ..Default::default()
         })
     };
     match pso {
-        Ok(pso) => Some(Pass { root, pso }),
+        Ok(pso) => Some(pso),
         Err(e) => {
             tracing::warn!(what, error = %e, "host ray tracing: a pass of ours has no pipeline");
             None
         }
     }
+}
+
+/// One of our passes, `source` compiled for a root signature of `shape`.
+fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> Option<Pass> {
+    let mut params = vec![crate::host::root_param_constants(0, shape.constants)];
+    params.extend((0..shape.srvs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, r)));
+    params.extend((0..shape.uavs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, r)));
+    let root = crate::host::root_signature_from_params(device, &params).ok()?;
+    let pso = pass_pso(device, what, source, &root)?;
+    Some(Pass { root, pso })
 }
 
 /// The bytes [`DECODE`] writes for `triangles` triangles, on 256 bytes: 12 a pair.
@@ -4974,55 +5364,85 @@ cbuffer C : register(b0) {
     uint triangles; uint first; uint geometry; uint geometries;
     uint format; uint stride; uint vertices; uint vbias;
     uint index_size; uint ibias; uint transform; uint tbias;
-    uint threads; uint unused0; uint unused1; uint unused2;
+    uint threads; uint out_base; uint unused1; uint unused2;
 };
 ByteAddressBuffer vb : register(t0);
 ByteAddressBuffer ib : register(t1);
 ByteAddressBuffer tf : register(t2);
 RWByteAddressBuffer outb : register(u0);
-uint byte_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 3u) * 8u)) & 0xFFu; }
-uint half_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 2u) * 8u)) & 0xFFFFu; }
-float unorm16(uint h) { return float(h) / 65535.0; }
-float snorm16(uint h) { return max(float(asint(h << 16u) >> 16) / 32767.0, -1.0); }
-float unorm8(uint b) { return float(b) / 255.0; }
-float snorm8(uint b) { return max(float(asint(b << 24u) >> 24) / 127.0, -1.0); }
+uint3 half3_at(uint a) {
+    uint2 w = vb.Load2(a & ~3u);
+    if ((a & 2u) == 0u) return uint3(w.x & 0xFFFFu, w.x >> 16u, w.y & 0xFFFFu);
+    return uint3(w.x >> 16u, w.y & 0xFFFFu, w.y >> 16u);
+}
+uint2 half2_at(uint a) {
+    if ((a & 2u) == 0u) {
+        uint w = vb.Load(a);
+        return uint2(w & 0xFFFFu, w >> 16u);
+    }
+    uint2 w = vb.Load2(a & ~3u);
+    return uint2(w.x >> 16u, w.y & 0xFFFFu);
+}
+uint3 byte3_at(uint a) {
+    uint2 w = vb.Load2(a & ~3u);
+    uint s = (a & 3u) * 8u;
+    uint packed = (s == 0u) ? w.x : ((w.x >> s) | (w.y << (32u - s)));
+    return uint3(packed & 0xFFu, (packed >> 8u) & 0xFFu, (packed >> 16u) & 0xFFu);
+}
+uint2 byte2_at(uint a) {
+    uint2 w = vb.Load2(a & ~3u);
+    uint s = (a & 3u) * 8u;
+    uint packed = (s == 0u) ? w.x : ((w.x >> s) | (w.y << (32u - s)));
+    return uint2(packed & 0xFFu, (packed >> 8u) & 0xFFu);
+}
+float3 unorm16_3(uint3 h) { return float3(h) / 65535.0; }
+float2 unorm16_2(uint2 h) { return float2(h) / 65535.0; }
+float3 snorm16_3(uint3 h) { return max(float3(asint(h << 16u) >> 16) / 32767.0, -1.0); }
+float2 snorm16_2(uint2 h) { return max(float2(asint(h << 16u) >> 16) / 32767.0, -1.0); }
+float3 unorm8_3(uint3 b) { return float3(b) / 255.0; }
+float2 unorm8_2(uint2 b) { return float2(b) / 255.0; }
+float3 snorm8_3(uint3 b) { return max(float3(asint(b << 24u) >> 24) / 127.0, -1.0); }
+float2 snorm8_2(uint2 b) { return max(float2(asint(b << 24u) >> 24) / 127.0, -1.0); }
 float3 vertex(uint v) {
     uint a = vbias + stride * min(v, vertices - 1u);
     if (format == 6u) return asfloat(vb.Load3(a));
-    if (format == 10u) return f16tof32(uint3(half_at(a), half_at(a + 2u), half_at(a + 4u)));
-    if (format == 34u) return float3(f16tof32(uint2(half_at(a), half_at(a + 2u))), 0.0);
-    if (format == 13u) return float3(snorm16(half_at(a)), snorm16(half_at(a + 2u)), snorm16(half_at(a + 4u)));
-    if (format == 37u) return float3(snorm16(half_at(a)), snorm16(half_at(a + 2u)), 0.0);
-    if (format == 11u) return float3(unorm16(half_at(a)), unorm16(half_at(a + 2u)), unorm16(half_at(a + 4u)));
-    if (format == 35u) return float3(unorm16(half_at(a)), unorm16(half_at(a + 2u)), 0.0);
+    if (format == 10u) return f16tof32(half3_at(a));
+    if (format == 13u) return snorm16_3(half3_at(a));
+    if (format == 11u) return unorm16_3(half3_at(a));
+    if (format == 34u) return float3(f16tof32(half2_at(a)), 0.0);
+    if (format == 37u) return float3(snorm16_2(half2_at(a)), 0.0);
+    if (format == 35u) return float3(unorm16_2(half2_at(a)), 0.0);
     if (format == 24u) {
         uint w = vb.Load(a);
         return float3(float(w & 0x3FFu), float((w >> 10) & 0x3FFu), float((w >> 20) & 0x3FFu)) / 1023.0;
     }
-    if (format == 28u) return float3(unorm8(byte_at(a)), unorm8(byte_at(a + 1u)), unorm8(byte_at(a + 2u)));
-    if (format == 31u) return float3(snorm8(byte_at(a)), snorm8(byte_at(a + 1u)), snorm8(byte_at(a + 2u)));
-    if (format == 49u) return float3(unorm8(byte_at(a)), unorm8(byte_at(a + 1u)), 0.0);
-    if (format == 51u) return float3(snorm8(byte_at(a)), snorm8(byte_at(a + 1u)), 0.0);
+    if (format == 28u) return unorm8_3(byte3_at(a));
+    if (format == 31u) return snorm8_3(byte3_at(a));
+    if (format == 49u) return float3(unorm8_2(byte2_at(a)), 0.0);
+    if (format == 51u) return float3(snorm8_2(byte2_at(a)), 0.0);
     return float3(0.0, 0.0, 0.0);
 }
-uint index_of(uint k) {
-    if (index_size == 0u) return k;
+uint3 indices_of(uint t) {
     if (index_size == 2u) {
-        uint a = ibias + 2u * k;
-        return (ib.Load(a & ~3u) >> ((a & 2u) * 8u)) & 0xFFFFu;
+        uint a = ibias + 6u * t;
+        uint2 w = ib.Load2(a & ~3u);
+        if ((a & 2u) == 0u) return uint3(w.x & 0xFFFFu, w.x >> 16u, w.y & 0xFFFFu);
+        return uint3(w.x >> 16u, w.y & 0xFFFFu, w.y >> 16u);
     }
-    return ib.Load(ibias + 4u * k);
+    if (index_size == 4u) return ib.Load3(ibias + 12u * t);
+    uint k = 3u * t;
+    return uint3(k, k + 1u, k + 2u);
 }
 float3 placed(float3 p, float4 r0, float4 r1, float4 r2) {
     if (transform == 0u) return p;
     return float3(dot(r0.xyz, p) + r0.w, dot(r1.xyz, p) + r1.w, dot(r2.xyz, p) + r2.w);
 }
-[numthreads(64, 1, 1)]
+[numthreads(256, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x == 0u) {
-        if (geometry == 0u) outb.Store(0u, geometries);
-        outb.Store(4u + 4u * geometry, first);
-        if (geometry + 1u == geometries) outb.Store(8u + 4u * geometry, first + triangles);
+        if (geometry == 0u) outb.Store(out_base, geometries);
+        outb.Store(out_base + 4u + 4u * geometry, first);
+        if (geometry + 1u == geometries) outb.Store(out_base + 8u + 4u * geometry, first + triangles);
     }
     float4 r0 = float4(0.0, 0.0, 0.0, 0.0);
     float4 r1 = float4(0.0, 0.0, 0.0, 0.0);
@@ -5032,11 +5452,12 @@ void main(uint3 id : SV_DispatchThreadID) {
         r1 = asfloat(tf.Load4(tbias + 16u));
         r2 = asfloat(tf.Load4(tbias + 32u));
     }
-    uint area = 4u * (geometries + 2u);
+    uint area = out_base + 4u * (geometries + 2u);
     for (uint t = id.x; t < triangles; t += threads) {
-        float3 p0 = placed(vertex(index_of(3u * t)), r0, r1, r2);
-        float3 p1 = placed(vertex(index_of(3u * t + 1u)), r0, r1, r2);
-        float3 p2 = placed(vertex(index_of(3u * t + 2u)), r0, r1, r2);
+        uint3 idx = indices_of(t);
+        float3 p0 = placed(vertex(idx.x), r0, r1, r2);
+        float3 p1 = placed(vertex(idx.y), r0, r1, r2);
+        float3 p2 = placed(vertex(idx.z), r0, r1, r2);
         uint at = area + 36u * (first + t);
         outb.Store3(at, asuint(p0));
         outb.Store3(at + 12u, asuint(p1));
@@ -5045,12 +5466,222 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 ";
 
+/// Specialized fast-path variant of [`TRIANGLES`] for `R32G32B32_FLOAT` vertices
+/// and `R16_UINT` indices (all decoded console meshes and standard static/dynamic
+/// meshes): zero format/index branching, single `ib.Load2` per triangle.
+const TRIANGLES_F32_U16: &str = r"
+cbuffer C : register(b0) {
+    uint triangles; uint first; uint geometry; uint geometries;
+    uint format; uint stride; uint vertices; uint vbias;
+    uint index_size; uint ibias; uint transform; uint tbias;
+    uint threads; uint out_base; uint unused1; uint unused2;
+};
+ByteAddressBuffer vb : register(t0);
+ByteAddressBuffer ib : register(t1);
+ByteAddressBuffer tf : register(t2);
+RWByteAddressBuffer outb : register(u0);
+float3 placed(float3 p, float4 r0, float4 r1, float4 r2) {
+    return float3(dot(r0.xyz, p) + r0.w, dot(r1.xyz, p) + r1.w, dot(r2.xyz, p) + r2.w);
+}
+[numthreads(256, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x == 0u) {
+        if (geometry == 0u) outb.Store(out_base, geometries);
+        outb.Store(out_base + 4u + 4u * geometry, first);
+        if (geometry + 1u == geometries) outb.Store(out_base + 8u + 4u * geometry, first + triangles);
+    }
+    uint last_v = vertices - 1u;
+    uint area = out_base + 4u * (geometries + 2u);
+    if (transform == 0u) {
+        for (uint t = id.x; t < triangles; t += threads) {
+            uint a = ibias + 6u * t;
+            uint2 w = ib.Load2(a & ~3u);
+            uint3 idx = ((a & 2u) == 0u)
+                ? uint3(w.x & 0xFFFFu, w.x >> 16u, w.y & 0xFFFFu)
+                : uint3(w.x >> 16u, w.y & 0xFFFFu, w.y >> 16u);
+            uint3 p0 = vb.Load3(vbias + stride * min(idx.x, last_v));
+            uint3 p1 = vb.Load3(vbias + stride * min(idx.y, last_v));
+            uint3 p2 = vb.Load3(vbias + stride * min(idx.z, last_v));
+            uint at = area + 36u * (first + t);
+            outb.Store3(at, p0);
+            outb.Store3(at + 12u, p1);
+            outb.Store3(at + 24u, p2);
+        }
+    } else if (id.x < triangles) {
+        float4 r0 = asfloat(tf.Load4(tbias));
+        float4 r1 = asfloat(tf.Load4(tbias + 16u));
+        float4 r2 = asfloat(tf.Load4(tbias + 32u));
+        for (uint t = id.x; t < triangles; t += threads) {
+            uint a = ibias + 6u * t;
+            uint2 w = ib.Load2(a & ~3u);
+            uint3 idx = ((a & 2u) == 0u)
+                ? uint3(w.x & 0xFFFFu, w.x >> 16u, w.y & 0xFFFFu)
+                : uint3(w.x >> 16u, w.y & 0xFFFFu, w.y >> 16u);
+            float3 p0 = placed(asfloat(vb.Load3(vbias + stride * min(idx.x, last_v))), r0, r1, r2);
+            float3 p1 = placed(asfloat(vb.Load3(vbias + stride * min(idx.y, last_v))), r0, r1, r2);
+            float3 p2 = placed(asfloat(vb.Load3(vbias + stride * min(idx.z, last_v))), r0, r1, r2);
+            uint at = area + 36u * (first + t);
+            outb.Store3(at, asuint(p0));
+            outb.Store3(at + 12u, asuint(p1));
+            outb.Store3(at + 24u, asuint(p2));
+        }
+    }
+}
+";
+
+/// Mega-batched variant of [`TRIANGLES`]: copies many geometries sharing
+/// `(vb, ib, tf)` backing buffers in a single `Dispatch(total_groups, 1, 1)`
+/// using a `group_map` (`uint2(geo_idx, local_group)`) and 64-byte `GeoDesc`
+/// table in `meta` (`t3`), eliminating per-geometry UAV barriers on `u0`.
+const TRIANGLES_BATCH: &str = r"
+cbuffer C : register(b0) { uint desc_offset; uint total_groups; };
+ByteAddressBuffer vb : register(t0);
+ByteAddressBuffer ib : register(t1);
+ByteAddressBuffer tf : register(t2);
+ByteAddressBuffer meta : register(t3);
+RWByteAddressBuffer outb : register(u0);
+uint3 half3_at(uint a) {
+    uint2 w = vb.Load2(a & ~3u);
+    if ((a & 2u) == 0u) return uint3(w.x & 0xFFFFu, w.x >> 16u, w.y & 0xFFFFu);
+    return uint3(w.x >> 16u, w.y & 0xFFFFu, w.y >> 16u);
+}
+uint2 half2_at(uint a) {
+    if ((a & 2u) == 0u) {
+        uint w = vb.Load(a);
+        return uint2(w & 0xFFFFu, w >> 16u);
+    }
+    uint2 w = vb.Load2(a & ~3u);
+    return uint2(w.x >> 16u, w.y & 0xFFFFu);
+}
+uint3 byte3_at(uint a) {
+    uint2 w = vb.Load2(a & ~3u);
+    uint s = (a & 3u) * 8u;
+    uint packed = (s == 0u) ? w.x : ((w.x >> s) | (w.y << (32u - s)));
+    return uint3(packed & 0xFFu, (packed >> 8u) & 0xFFu, (packed >> 16u) & 0xFFu);
+}
+uint2 byte2_at(uint a) {
+    uint2 w = vb.Load2(a & ~3u);
+    uint s = (a & 3u) * 8u;
+    uint packed = (s == 0u) ? w.x : ((w.x >> s) | (w.y << (32u - s)));
+    return uint2(packed & 0xFFu, (packed >> 8u) & 0xFFu);
+}
+float3 unorm16_3(uint3 h) { return float3(h) / 65535.0; }
+float2 unorm16_2(uint2 h) { return float2(h) / 65535.0; }
+float3 snorm16_3(uint3 h) { return max(float3(asint(h << 16u) >> 16) / 32767.0, -1.0); }
+float2 snorm16_2(uint2 h) { return max(float2(asint(h << 16u) >> 16) / 32767.0, -1.0); }
+float3 unorm8_3(uint3 b) { return float3(b) / 255.0; }
+float2 unorm8_2(uint2 b) { return float2(b) / 255.0; }
+float3 snorm8_3(uint3 b) { return max(float3(asint(b << 24u) >> 24) / 127.0, -1.0); }
+float2 snorm8_2(uint2 b) { return max(float2(asint(b << 24u) >> 24) / 127.0, -1.0); }
+float3 vertex_of(uint v, uint format, uint stride, uint last_v, uint vbias) {
+    uint a = vbias + stride * min(v, last_v);
+    if (format == 6u) return asfloat(vb.Load3(a));
+    if (format == 10u) return f16tof32(half3_at(a));
+    if (format == 13u) return snorm16_3(half3_at(a));
+    if (format == 11u) return unorm16_3(half3_at(a));
+    if (format == 34u) return float3(f16tof32(half2_at(a)), 0.0);
+    if (format == 37u) return float3(snorm16_2(half2_at(a)), 0.0);
+    if (format == 35u) return float3(unorm16_2(half2_at(a)), 0.0);
+    if (format == 24u) {
+        uint w = vb.Load(a);
+        return float3(float(w & 0x3FFu), float((w >> 10) & 0x3FFu), float((w >> 20) & 0x3FFu)) / 1023.0;
+    }
+    if (format == 28u) return unorm8_3(byte3_at(a));
+    if (format == 31u) return snorm8_3(byte3_at(a));
+    if (format == 49u) return float3(unorm8_2(byte2_at(a)), 0.0);
+    if (format == 51u) return float3(snorm8_2(byte2_at(a)), 0.0);
+    return float3(0.0, 0.0, 0.0);
+}
+uint3 indices_of(uint t, uint index_size, uint ibias) {
+    if (index_size == 2u) {
+        uint a = ibias + 6u * t;
+        uint2 w = ib.Load2(a & ~3u);
+        if ((a & 2u) == 0u) return uint3(w.x & 0xFFFFu, w.x >> 16u, w.y & 0xFFFFu);
+        return uint3(w.x >> 16u, w.y & 0xFFFFu, w.y >> 16u);
+    }
+    if (index_size == 4u) return ib.Load3(ibias + 12u * t);
+    uint k = 3u * t;
+    return uint3(k, k + 1u, k + 2u);
+}
+float3 placed(float3 p, float4 r0, float4 r1, float4 r2) {
+    return float3(dot(r0.xyz, p) + r0.w, dot(r1.xyz, p) + r1.w, dot(r2.xyz, p) + r2.w);
+}
+[numthreads(256, 1, 1)]
+void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
+    if (gid.x >= total_groups) return;
+    uint2 gm = meta.Load2(8u * gid.x);
+    uint bd = desc_offset + 64u * gm.x;
+    uint4 d0 = meta.Load4(bd);
+    uint4 d1 = meta.Load4(bd + 16u);
+    uint4 d2 = meta.Load4(bd + 32u);
+    uint out_base = meta.Load(bd + 48u);
+    uint triangles = d0.x;
+    uint first = d0.y;
+    uint geometry = d0.z;
+    uint geometries = d0.w;
+    uint t = gm.y * 256u + tid.x;
+    if (t == 0u) {
+        if (geometry == 0u) outb.Store(out_base, geometries);
+        outb.Store(out_base + 4u + 4u * geometry, first);
+        if (geometry + 1u == geometries) outb.Store(out_base + 8u + 4u * geometry, first + triangles);
+    }
+    if (t >= triangles) return;
+    uint format = d1.x;
+    uint stride = d1.y;
+    uint last_v = d1.z - 1u;
+    uint vbias = d1.w;
+    uint index_size = d2.x;
+    uint ibias = d2.y;
+    uint transform = d2.z;
+    uint tbias = d2.w;
+    uint at = out_base + 4u * (geometries + 2u) + 36u * (first + t);
+    if (format == 6u && index_size == 2u) {
+        uint a = ibias + 6u * t;
+        uint2 w = ib.Load2(a & ~3u);
+        uint3 idx = ((a & 2u) == 0u)
+            ? uint3(w.x & 0xFFFFu, w.x >> 16u, w.y & 0xFFFFu)
+            : uint3(w.x >> 16u, w.y & 0xFFFFu, w.y >> 16u);
+        uint3 p0 = vb.Load3(vbias + stride * min(idx.x, last_v));
+        uint3 p1 = vb.Load3(vbias + stride * min(idx.y, last_v));
+        uint3 p2 = vb.Load3(vbias + stride * min(idx.z, last_v));
+        if (transform == 0u) {
+            outb.Store3(at, p0);
+            outb.Store3(at + 12u, p1);
+            outb.Store3(at + 24u, p2);
+        } else {
+            float4 r0 = asfloat(tf.Load4(tbias));
+            float4 r1 = asfloat(tf.Load4(tbias + 16u));
+            float4 r2 = asfloat(tf.Load4(tbias + 32u));
+            outb.Store3(at, asuint(placed(asfloat(p0), r0, r1, r2)));
+            outb.Store3(at + 12u, asuint(placed(asfloat(p1), r0, r1, r2)));
+            outb.Store3(at + 24u, asuint(placed(asfloat(p2), r0, r1, r2)));
+        }
+        return;
+    }
+    uint3 idx = indices_of(t, index_size, ibias);
+    float3 q0 = vertex_of(idx.x, format, stride, last_v, vbias);
+    float3 q1 = vertex_of(idx.y, format, stride, last_v, vbias);
+    float3 q2 = vertex_of(idx.z, format, stride, last_v, vbias);
+    if (transform != 0u) {
+        float4 r0 = asfloat(tf.Load4(tbias));
+        float4 r1 = asfloat(tf.Load4(tbias + 16u));
+        float4 r2 = asfloat(tf.Load4(tbias + 32u));
+        q0 = placed(q0, r0, r1, r2);
+        q1 = placed(q1, r0, r1, r2);
+        q2 = placed(q2, r0, r1, r2);
+    }
+    outb.Store3(at, asuint(q0));
+    outb.Store3(at + 12u, asuint(q1));
+    outb.Store3(at + 24u, asuint(q2));
+}
+";
+
 /// A range of the pool copied to another: `quads` 16-byte units from byte `source` to byte
 /// `dest` of u0, the threads stepping by `threads`.
 const COPY: &str = r"
 cbuffer C : register(b0) { uint source; uint dest; uint quads; uint threads; };
 RWByteAddressBuffer pool : register(u0);
-[numthreads(64, 1, 1)]
+[numthreads(256, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     for (uint q = id.x; q < quads; q += threads) {
         pool.Store4(dest + 16u * q, pool.Load4(source + 16u * q));
@@ -6500,6 +7131,52 @@ mod triangles_shader_tests {
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
+
+        let mut fast_code: Option<ID3DBlob> = None;
+        let mut fast_errors: Option<ID3DBlob> = None;
+        // SAFETY: static source string and entry/target literals live for the call.
+        let fast_res = unsafe {
+            D3DCompile(
+                TRIANGLES_F32_U16.as_ptr().cast(),
+                TRIANGLES_F32_U16.len(),
+                PCSTR::null(),
+                None,
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                D3DCOMPILE_OPT_LEVEL3,
+                0,
+                &mut fast_code,
+                Some(&mut fast_errors),
+            )
+        };
+        assert!(fast_res.is_ok(), "TRIANGLES_F32_U16 shader failed to compile: {fast_res:?}");
+        let fast_blob = fast_code.expect("compiled fast DXBC blob");
+        // SAFETY: valid COM blob returned by D3DCompile.
+        assert!(unsafe { fast_blob.GetBufferSize() } > 0);
+
+        let mut batch_code: Option<ID3DBlob> = None;
+        let mut batch_errors: Option<ID3DBlob> = None;
+        // SAFETY: static source string and entry/target literals live for the call.
+        let batch_res = unsafe {
+            D3DCompile(
+                TRIANGLES_BATCH.as_ptr().cast(),
+                TRIANGLES_BATCH.len(),
+                PCSTR::null(),
+                None,
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                D3DCOMPILE_OPT_LEVEL3,
+                0,
+                &mut batch_code,
+                Some(&mut batch_errors),
+            )
+        };
+        assert!(batch_res.is_ok(), "TRIANGLES_BATCH shader failed to compile: {batch_res:?}");
+        let batch_blob = batch_code.expect("compiled batch DXBC blob");
+        // SAFETY: valid COM blob returned by D3DCompile.
+        assert!(unsafe { batch_blob.GetBufferSize() } > 0);
     }
 
     #[test]

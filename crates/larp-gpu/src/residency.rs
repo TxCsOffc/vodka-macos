@@ -52,11 +52,24 @@ fn paging() -> std::sync::MutexGuard<'static, Paging> {
     PAGING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Set once `EnqueueMakeResident` fails on this driver (e.g. D3DMetal reports
+/// `Unsupported: ID3D12Device3::EnqueueMakeResident`) so subsequent textures
+/// skip the wasted not-resident create + drop + re-create cycle.
+static UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+
 /// A resource created with CREATE_NOT_RESIDENT must be enqueued before
 /// publication. Older drivers keep the resident creation path.
 pub(crate) fn texture_heap_flag(device: &ID3D12Device) -> D3D12_HEAP_FLAGS {
+    if UNSUPPORTED.load(Ordering::Relaxed) {
+        return D3D12_HEAP_FLAG_NONE;
+    }
     let paging = DEVICE.get_or_init(|| {
         if !crate::perf_flags::async_resident() {
+            return None;
+        }
+        // D3DMetal does not implement ID3D12Device3::EnqueueMakeResident; avoid
+        // double-creating every committed read-only texture unless explicitly forced.
+        if larp_core::host::on_macos() && std::env::var("LARP_ASYNC_RESIDENT").as_deref() != Ok("1") {
             return None;
         }
         device
@@ -105,9 +118,10 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
     if let Err(e) = asked {
         p.free.push(f);
         ASYNC_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+        UNSUPPORTED.store(true, Ordering::Relaxed);
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {
-            tracing::info!(error = %e, "residency: EnqueueMakeResident refused; that texture made resident at its creation (said once)");
+            tracing::info!(error = %e, "residency: EnqueueMakeResident refused; disabling async residency for subsequent textures (said once)");
         }
         return false;
     }

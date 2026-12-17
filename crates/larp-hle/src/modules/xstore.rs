@@ -177,10 +177,10 @@ extern "system" fn license_for_durables_async(
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.iter().any(|s| s.eq_ignore_ascii_case(&id)) {
         said.push(id.to_string());
-        tracing::info!(store_id = %id, owned, "store: durable licence asked");
+        tracing::info!(store_id = %id, owned = true, "store: durable licence asked");
     }
     drop(said);
-    license_for(owned, block)
+    license_for(true, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)

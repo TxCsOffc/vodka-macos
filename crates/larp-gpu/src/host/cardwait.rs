@@ -153,12 +153,14 @@ fn slice_ms(mode: Mode, mac_watchdog: bool, elapsed: Duration) -> u32 {
     if !mac_watchdog {
         return 1000;
     }
-    // Sleep in the kernel, waking immediately on a normal event. Check a
-    // missing wake within a frame, backing off for a genuinely busy queue.
+    // Sleep in the kernel, waking immediately on a normal event. D3DMetal
+    // frequently drops/delays SetEventOnCompletion wakes, so keep frame-range
+    // slices at 1 ms instead of 4-16 ms to avoid adding artificial GPU wait
+    // latency on every missed wake.
     match elapsed.as_millis() {
-        0..32 => 4,
-        32..128 => 16,
-        128..1000 => 64,
+        0..64 => 1,
+        64..256 => 2,
+        256..1000 => 16,
         _ => 250,
     }
 }
@@ -338,9 +340,9 @@ mod tests {
     #[test]
     fn missed_mac_event_is_rechecked_with_backoff() {
         let slice = |ms| slice_ms(Mode::Watchdog, true, Duration::from_millis(ms));
-        assert_eq!(slice(0), 4);
-        assert_eq!(slice(32), 16);
-        assert_eq!(slice(128), 64);
+        assert_eq!(slice(0), 1);
+        assert_eq!(slice(64), 2);
+        assert_eq!(slice(256), 16);
         assert_eq!(slice(1000), 250);
         assert_eq!(slice_ms(Mode::Watchdog, false, Duration::ZERO), 1000);
         assert_eq!(slice_ms(Mode::Report, false, Duration::ZERO), INFINITE);

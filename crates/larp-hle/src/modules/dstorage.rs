@@ -230,11 +230,35 @@ extern "system" fn create_queue(
     )
 }
 
+/// Minimum staging budget on macOS (`LARP_DSTORAGE_STAGING_MB`, default 256 MiB
+/// on macOS, 0 elsewhere). The title asks for the console's 32 MiB staging cap,
+/// which assumes Xbox's hardware BCPack/zlib ASIC; under software decompression
+/// on macOS, 32 MiB starves workers during high-speed driving.
+fn staging_floor() -> u64 {
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        let mb = std::env::var("LARP_DSTORAGE_STAGING_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(if larp_core::host::on_macos() { 256 } else { 0 });
+        mb.min(4096) << 20
+    })
+}
+
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    tracing::debug!(size, "dstorage: staging buffer size");
+    let effective = u64::from(size).max(staging_floor());
+    if effective > u64::from(size) {
+        tracing::info!(
+            requested_mb = size >> 20,
+            effective_mb = effective >> 20,
+            "dstorage: raised staging buffer cap (LARP_DSTORAGE_STAGING_MB)"
+        );
+    } else {
+        tracing::debug!(size, "dstorage: staging buffer size");
+    }
     if let Some(scheduler) = scheduler() {
-        scheduler.lock().staging = u64::from(size);
+        scheduler.lock().staging = effective;
     }
     S_OK
 }
@@ -423,7 +447,14 @@ struct Lanes {
     clock: [u64; 4],
     now: u64,
     lane_now: [u64; 4],
+    /// 64 KiB page refcounts for all active (`unsubmitted` + `reads` + `running`)
+    /// address-destination reads so `destination_in_flight` avoids O(N) scans.
+    dest_pages: BTreeMap<usize, u32>,
 }
+
+/// Active address-destination reads across all lanes (zero-lock fast path for
+/// `destination_in_flight` when idle).
+static IN_FLIGHT_ADDRS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// A queue's requests in the scheduler.
 struct Lane {
@@ -528,12 +559,13 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_id: 0,
                     next_seq: 0,
                     staged: 0,
-                    staging: STAGING,
+                    staging: STAGING.max(staging_floor()),
                     starved: false,
                     blocked: None,
                     clock: [0; 4],
                     now: 0,
                     lane_now: [0; 4],
+                    dest_pages: BTreeMap::new(),
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -598,9 +630,10 @@ fn depth_now() -> (usize, usize) {
 fn work(scheduler: &'static Scheduler) {
     crate::modules::placement::bind_background_ecores(true);
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression at NORMAL
-    // so Windows never starves world/map streaming behind game threads on 6C/12T CPUs (#185),
-    // while audio workers stay protected at HIGHEST / TIME_CRITICAL.
+    // SAFETY: pseudo-handle is valid for the current thread; keep decompression
+    // at NORMAL so Windows never starves streaming (#185) and macOS/CrossOver
+    // schedules workers on fast P-cores instead of exiling them to slow E-cores
+    // (BELOW_NORMAL maps to utility/background QoS on Apple Silicon).
     unsafe {
         windows_sys::Win32::System::Threading::SetThreadPriority(
             windows_sys::Win32::System::Threading::GetCurrentThread(),
@@ -736,6 +769,7 @@ impl Lanes {
         self.clock[class] += size * COST[class];
         self.lane_now[class] = lane.clock;
         lane.clock += size;
+        self.publish_depth();
         Some(Job {
             lane: id,
             seq,
@@ -750,15 +784,50 @@ impl Lanes {
         self.staged -= std::mem::take(&mut job.staging);
     }
 
+    fn note_dest(&mut self, dest: Option<(usize, usize)>, add: bool) {
+        let Some((at, len)) = dest else { return };
+        let end = at.saturating_add(len.max(1));
+        let (first, last) = (at >> 16, (end - 1) >> 16);
+        if add {
+            IN_FLIGHT_ADDRS.fetch_add(1, Ordering::AcqRel);
+            for p in first..=last {
+                *self.dest_pages.entry(p).or_insert(0) += 1;
+            }
+        } else {
+            IN_FLIGHT_ADDRS.fetch_sub(1, Ordering::AcqRel);
+            for p in first..=last {
+                if let Some(count) = self.dest_pages.get_mut(&p) {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.dest_pages.remove(&p);
+                    }
+                }
+            }
+        }
+    }
+
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
+        let mut finished_dest = None;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
-            lane.running.remove(&job.seq);
+            finished_dest = lane.running.remove(&job.seq).flatten();
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
             }
             lane.flush();
         }
+        self.note_dest(finished_dest, false);
+        self.publish_depth();
+    }
+
+    fn publish_depth(&self) {
+        let mut waiting = 0u64;
+        let mut running = 0u64;
+        for l in self.lanes.values() {
+            waiting += l.reads.len() as u64;
+            running += l.running.len() as u64;
+        }
+        larp_gpu::dstorage_depth(waiting, running);
     }
 
     /// Moves a queue's enqueued commands to the workers (on the title's
@@ -796,6 +865,7 @@ impl Lanes {
         }
         lane.flush();
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+        self.publish_depth();
     }
 }
 
@@ -876,8 +946,10 @@ fn close_lane(id: u64) {
         return;
     };
     lane.closed = true;
+    let mut dropped_dests = Vec::new();
     for command in lane.unsubmitted.drain(..) {
         if let Command::Read(r, into) = command {
+            dropped_dests.push(r.address_destination());
             dropped_requests.push(r);
             if let Some(into) = into {
                 dropped.push(into);
@@ -885,12 +957,16 @@ fn close_lane(id: u64) {
         }
     }
     for (_, r, _, into) in lane.reads.drain(..) {
+        dropped_dests.push(r.address_destination());
         dropped_requests.push(r);
         if let Some(into) = into {
             dropped.push(into);
         }
     }
     lane.statuses.clear(); // releases their arrays
+    for dest in dropped_dests {
+        lanes.note_dest(dest, false);
+    }
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
             .finished
@@ -988,12 +1064,19 @@ impl std::ops::Deref for QueuedRequest {
 /// allocator's question before it hands a released block out again
 /// (`larp_gpu::pager` `install`).
 pub fn destination_in_flight(at: usize, len: usize) -> bool {
+    if IN_FLIGHT_ADDRS.load(Ordering::Acquire) == 0 {
+        return false;
+    }
     let Some(scheduler) = scheduler() else {
         return false;
     };
     let end = at.saturating_add(len.max(1));
-    let meets = |d: Option<(usize, usize)>| d.is_some_and(|(a, n)| a < end && at < a.saturating_add(n.max(1)));
+    let (first_page, last_page) = (at >> 16, (end - 1) >> 16);
     let lanes = scheduler.lock();
+    if lanes.dest_pages.range(first_page..=last_page).next().is_none() {
+        return false;
+    }
+    let meets = |d: Option<(usize, usize)>| d.is_some_and(|(a, n)| a < end && at < a.saturating_add(n.max(1)));
     lanes.lanes.values().any(|l| {
         l.unsubmitted.iter().any(|c| matches!(c, Command::Read(r, _) if meets(r.address_destination())))
             || l.reads.iter().any(|r| meets(r.1.address_destination()))
@@ -1134,12 +1217,17 @@ fn queue(this: QueueRef, command: Command) {
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
     }
+    let added_dest = match &command {
+        Command::Read(r, _) => r.address_destination(),
+        Command::Status(_) => None,
+    };
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         drop(lanes);
         drop_unrun(command);
         return;
     };
     lane.unsubmitted.push(command);
+    lanes.note_dest(added_dest, true);
 }
 
 extern "system" fn submit(this: QueueRef) {
@@ -1730,6 +1818,7 @@ mod queue_tests {
             clock: [0; 4],
             now: 0,
             lane_now: [0; 4],
+            dest_pages: BTreeMap::new(),
         }
     }
 

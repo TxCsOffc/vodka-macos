@@ -33,3 +33,4 @@ node_modules/
 /logs/
 /saves/
 /storage/
+.DS_Store

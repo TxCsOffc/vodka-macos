@@ -780,7 +780,7 @@ pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
 pub(super) fn bind_ahead_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        larp_core::host::on_macos() && lazy_pipelines() && wait_all_graphics()
+        larp_core::host::on_macos() && lazy_pipelines()
             && std::env::var("LARP_MACOS_BIND_AHEAD").as_deref() != Ok("0")
     })
 }

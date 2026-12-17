@@ -3350,6 +3350,11 @@ pub(crate) struct ObjectUpload {
     /// in it.
     pub(crate) buffer: ID3D12Resource,
     pub(crate) copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+    /// Whether `host` had already been fed before this upload (a live update
+    /// vs a brand-new host copy's initial fill).
+    pub(crate) was_fed: bool,
+    /// Origin of this upload: `0` = Made, `1` = Unmap, `2` = Video.
+    pub(crate) fill_kind: u8,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for ObjectUpload {}
@@ -3948,9 +3953,15 @@ fn feed_made(
                 .collect();
             add(counts.textures + kind, 1);
             add(counts.bytes + kind, f.total);
+            let was_fed = host.fed();
+            let fill_kind = match fill {
+                Fill::Made => 0,
+                Fill::Unmap => 1,
+                Fill::Video { .. } => 2,
+            };
             // Queued before the host copy is said fed: a list that finds it
             // fed is submitted after this upload's drain.
-            lock(&OBJECT_UPLOADS).push(ObjectUpload { host: host.clone(), buffer, copies });
+            lock(&OBJECT_UPLOADS).push(ObjectUpload { host: host.clone(), buffer, copies, was_fed, fill_kind });
             fed.push((resource, host));
         }
     });
@@ -4187,9 +4198,32 @@ static OBJECT_UPLOADS: Mutex<Vec<ObjectUpload>> = Mutex::new(Vec::new());
 /// The uploads into title texture objects' host copies that wait (`Host::
 /// object_send`, ahead of the submission's lists: their copy takes each
 /// texture from the layouts the lists submitted so far left it in and
-/// back).
-pub(crate) fn take_objects() -> Vec<ObjectUpload> {
-    std::mem::take(&mut *lock(&OBJECT_UPLOADS))
+/// back). On compute submissions (`graphics == false`), Bink2 video uploads
+/// (`fill_kind == 2`, sampled only by graphics pixel shaders) stay queued for
+/// the next graphics submission so they never trigger unnecessary cross-queue
+/// `GRAPHICS`/`COMPUTE` waits.
+pub(crate) fn take_objects_for_queue(graphics: bool) -> Vec<ObjectUpload> {
+    let mut guard = lock(&OBJECT_UPLOADS);
+    if guard.is_empty() {
+        return Vec::new();
+    }
+    if graphics {
+        return std::mem::take(&mut *guard);
+    }
+    if guard.iter().all(|u| u.fill_kind == 2) {
+        return Vec::new();
+    }
+    let mut take = Vec::with_capacity(guard.len());
+    let mut keep = Vec::new();
+    for u in std::mem::take(&mut *guard) {
+        if u.fill_kind == 2 {
+            keep.push(u);
+        } else {
+            take.push(u);
+        }
+    }
+    *guard = keep;
+    take
 }
 
 /// An upload a drain records.

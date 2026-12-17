@@ -211,6 +211,11 @@ pub fn mapping_change(origin: MappingOrigin, map: bool, pages: u64) {
     #[cfg(not(feature = "diagnostics"))]
     let _ = (origin, map, pages);
 }
+/// Records live DirectStorage queue depth (`waiting`, `running`) for macOS
+/// hitch and 1-second frame-rate telemetry.
+pub fn dstorage_depth(waiting: u64, running: u64) {
+    host::set_dstorage_depth(waiting, running);
+}
 pub use watch::{
     ViewShort, kernel_write_begins, kernel_wrote, title_memory_reading, title_memory_remapped,
     title_memory_remapping,

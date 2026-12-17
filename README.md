@@ -1,22 +1,79 @@
-# VODKA for macOS
+# VODKA for macOS (Expanded)
 
-Run the Windows x64 VODKA compatibility layer on Apple silicon using Rosetta,
-Wine and Apple’s D3DMetal. This fork builds the CLI locally. Bring your own
-unpacked Xbox Series game files. The tested executable is version 1.0.2.1.
+An expanded macOS build focused on Apple Silicon + Metal 4 stability, visuals,
+controller support, and long-session performance. Bring your own unpacked Xbox
+Series game files (tested executable: `1.0.2.1`).
+
+## What’s added in `vodka-macos-expanded`
+
+- **Working Dynamic Weather** on macOS (falling airborne rain streaks with proper indoor/occlusion masking, plus improved atmospheric fog)
+- **Full HDR10 support** on macOS displays, including crisp HUD and menus
+- **Full PlayStation DualSense support** over Bluetooth (adaptive triggers, PS5-style rumble, light bar, and smooth Bluetooth audio handling)
+- **Several quality-of-life features**, such as native pause-menu UI navigation (including Exit Game) and first-person mode (configurable at your discretion)
+- **Long-session stability & performance** (no texture-streaming freezes, clean spatial audio, FSR 4 upscaling + MetalFX 2× Frame Generation, tested crash-free for 3+ hours)
+- **Optional clickable Desktop `.app` creator** with your own app name and custom icon
+
+*(Technical implementation details are documented in [docs/macos-expanded-notes.md](docs/macos-expanded-notes.md).)*
+
+## Tested Requirements (Important)
+
+- **Apple Silicon Mac** running **macOS with Metal 4** (tested on **M5 Pro 15-core, 48 GB RAM**, macOS 27.2)
+- **CrossOver Preview `Version 20261211 (27.0.0.41428)` or newer** — **required for CrossArch** (native ARM64 Wine). *Regular CrossOver does not support CrossArch yet.*
+- **Apple Game Porting Toolkit (D3DMetal `4.0b4` / `4.0b3+`)** — bundled in CrossOver Preview, or downloaded separately from [Apple Developer](https://developer.apple.com/download/all/?q=Game%20Porting%20Toolkit) and passed via `--gptk`.
+- **Xcode Command Line Tools** + **Homebrew** (`start-macos.sh` checks and offers to install Rust, LLVM, and MinGW automatically when building from source).
+
+> If you have both regular CrossOver and CrossOver Preview installed, explicitly select Preview on first launch:
+> ```sh
+> ./start-macos.sh --wine "/Applications/CrossOver Preview.app"
+> ```
+> If using a separate GPTK download from Apple Developer, add `--gptk "/path/to/GPTK/redist/lib"`.
+
+## Recommended Launch Command (Series X Quality, 1080p HDR10, FSR 4.1.1 + MetalFX 2× FG)
+
+```sh
+D3DM_MTL4=1 \
+D3DM_ENABLE_HDR=1 \
+LARP_HDR=1 \
+LARP_SUBRENDER_WORKERS=5 \
+LARP_DSTORAGE_WORKERS=8 \
+LARP_THIN_EARLY_PRIORITY=1 \
+LARP_THIN_LARGEST_FIRST=1 \
+LARP_MACOS_FRAME_PRIORITY=1 \
+./start-macos.sh --wine "/Applications/CrossOver Preview.app" --console series-x --output 1080p --render-mode quality --fsr4 full-rg
+```
+
+*(Add `VODKA_SKIP_BUILD=1` after the first build — or if using a prebuilt `vodka.exe` — to skip rebuilding.)*
+
+### Optional: Create a Desktop `.app` Launcher
+
+Terminal launching (`./start-macos.sh`) is the default and recommended for first-time setup and debugging. Once everything is working, you can optionally generate a clickable macOS `.app` on your Desktop (with your own app name and custom PNG/JPG icon, auto-fullscreen, and automatic log saving to `logs/latest.txt`):
+
+```sh
+./tools/macos/create-app.sh
+```
+
+### Benchmarks (Apple M5 Pro 48 GB, Series X Quality, 1080p HDR10, RT ON)
+
+| Session | Base FPS (Mean / Med) | Base Low (p5) / High (p95) | 2× MetalFX FG (Mean / Med) | Peak FPS | Notes |
+| --- | :---: | :---: | :---: | :---: | --- |
+| **Normal play** (5.4 min) | **22.5 / 22.8** | 17.7 / 28.5 | **43.9 / 44.5** | **30.2 / 60.0** | 0 errors, avg 7.5k draws/frame |
+| **3-hour endurance** | **21.0 / 20.3** | 15.5 / 28.7 | **41.4 / 40.1** | **30.9 / 61.9** | 0 errors, 0 crashes, 14.9 GB peak VRAM |
+| **While screen recording** | **19.5 / 18.9** | 15.4 / 26.2 | **38.7 / 37.5** | **30.0 / 60.0** | BetterCapture HW encode, avg 9.0k draws/frame |
+
+---
 
 ## Quick start
 
 1. Install [Apple Command Line Tools](https://developer.apple.com/xcode/resources/)
-   and [Homebrew](https://brew.sh/). Install [CrossOver for Mac](https://www.codeweavers.com/crossover/download)
-   and download the [Game Porting Toolkit evaluation environment](https://developer.apple.com/download/all/?q=Game%20Porting%20Toolkit).
-   Apple may require sign-in. If CrossOver already includes D3DMetal 4.0 beta 3
-   or newer and the DXC library, you can skip the separate toolkit download.
-2. [Download the source ZIP](https://github.com/mathiash98/vodka-macos/archive/refs/heads/main.zip)
+   and [Homebrew](https://brew.sh/). Install **CrossOver Preview (`20261211` / `27.0.0.41428`+)**
+   for CrossArch support, and download the [Game Porting Toolkit evaluation environment](https://developer.apple.com/download/all/?q=Game%20Porting%20Toolkit)
+   from Apple Developer if your CrossOver Preview does not already include D3DMetal 4.0b4 and DXC.
+2. [Download the source ZIP](https://github.com/tyomechka/vodka-macos-expanded/archive/refs/heads/main.zip)
    and extract it, or clone this repository.
 3. Double-click **Start VODKA.command**. The launcher checks dependencies, asks
    before installing missing build tools, builds VODKA and opens the game in a window.
    If Finder cannot run the shortcut, open Terminal in the extracted folder and
-   run `sh ./start-macos.sh`.
+   run `sh ./start-macos.sh --wine "/Applications/CrossOver Preview.app"`.
 4. Select the **game folder** or a **library folder** on any drive. You can also
    pick the executable, **MicrosoftGame.config**, a required DLL or a **.rpf**
    archive in the game’s root folder. VODKA checks the executable’s SHA-256,
@@ -35,9 +92,9 @@ needs the toolkit from step 5. Press Return on an empty line to quit.
 ### Terminal and changing paths
 
 ```sh
-git clone https://github.com/mathiash98/vodka-macos.git
-cd vodka-macos
-./start-macos.sh
+git clone https://github.com/tyomechka/vodka-macos-expanded.git
+cd vodka-macos-expanded
+./start-macos.sh --wine "/Applications/CrossOver Preview.app"
 ```
 
 | Task | Command |
@@ -52,7 +109,7 @@ cd vodka-macos
 | Enter paths without opening a picker | `sh ./start-macos.sh --manual` |
 | Pick a different game | `./start-macos.sh --choose` |
 | Select a library or external disk folder | `./start-macos.sh "/Volumes/Games/My Library"` |
-| Supply all paths yourself | `./start-macos.sh --wine "/Applications/CrossOver.app" --gptk "/Volumes/Games/GPTK/redist/lib" "/Volumes/Games/My Game/Renamed.exe"` |
+| Supply all paths yourself | `./start-macos.sh --wine "/Applications/CrossOver Preview.app" --gptk "/Volumes/Games/GPTK/redist/lib" "/Volumes/Games/My Game/Renamed.exe"` |
 | Check dependencies and paths without starting | `./start-macos.sh --check "/path/to/game"` |
 | Set up and build only | `./start-macos.sh --setup "/path/to/game"` |
 | Prewarm shaders and launch automatically | `sh ./start-macos.sh --prewarm` |
@@ -65,10 +122,13 @@ including local saves, and a separate **cache/** for compiled shaders. Back up
 CrossOver application untouched. The first launch can spend several minutes
 compiling shaders.
 
-Setup also looks for CrossOver Preview when regular CrossOver is absent.
-If both are installed, use `./start-macos.sh --wine "/Applications/CrossOver Preview.app"`
-to select Preview. Use `--gptk` to point to an external GPTK if needed.
-VODKA uses its own Wine prefix. You don't need to create a default bottle.
+CrossOver Preview (`20261211` / `27.0.0.41428` or newer) is required for
+CrossArch support. If regular CrossOver is also installed, pass
+`./start-macos.sh --wine "/Applications/CrossOver Preview.app"` on first launch
+so Preview is saved in `launcher.json`. Use `--gptk` to point to an external
+Apple Developer GPTK download if needed. VODKA uses its own managed Wine prefix
+(`~/.cache/vodka-macos/wineprefix-crossarch`), so you don't need to create a
+default bottle manually.
 
 For a faster return to your save, run `./start-macos.sh --quick-start`.
 The account picker may flash briefly while VODKA confirms Player A.
@@ -101,8 +161,8 @@ smaller set based on your play history.
 | --- | --- |
 | Mac | Apple silicon with hardware ray tracing. Tested on M5 Pro with macOS 27.2.1. Other Macs are unverified. |
 | [Rosetta 2](https://support.apple.com/en-us/102527) | Translates x86-64 code. The launcher offers Apple’s installer when missing. |
-| [Wine via CrossOver](https://www.codeweavers.com/crossover/download) | Tested with CrossOver 26.3, Wine 11.0. Use a licensed install or trial. A suitable standalone Wine tree can also be selected with `--wine`. |
-| [Apple Game Porting Toolkit](https://developer.apple.com/games/game-porting-toolkit/) | [Developer download](https://developer.apple.com/download/all/?q=Game%20Porting%20Toolkit) for D3DMetal 4.0 beta 3 or newer, including libdxcompiler.dylib and the Wine libraries. D3DMetal 3.0 is too old. |
+| [Wine via CrossOver Preview](https://www.codeweavers.com/preview) | **Required:** CrossOver Preview `Version 20261211 (27.0.0.41428)` or newer for **CrossArch** (native ARM64 Wine 11.23). Regular CrossOver does not support CrossArch yet. |
+| [Apple Game Porting Toolkit](https://developer.apple.com/games/game-porting-toolkit/) | [Developer download](https://developer.apple.com/download/all/?q=Game%20Porting%20Toolkit) for D3DMetal 4.0 beta 4 (4.0b3+ minimum), including `libdxcompiler.dylib` and the Wine libraries (skip if already bundled in your CrossOver Preview). D3DMetal 3.0 is too old. |
 | [Xcode tools](https://developer.apple.com/xcode/resources/) | Run `xcode-select --install` for clang, the macOS SDK, Git and Python 3. |
 | [Homebrew](https://brew.sh/) | Standard Apple silicon installation under `/opt/homebrew`. The launcher offers to install missing [LLVM](https://formulae.brew.sh/formula/llvm), [lld](https://formulae.brew.sh/formula/lld), [MinGW-w64](https://formulae.brew.sh/formula/mingw-w64) and [rustup](https://formulae.brew.sh/formula/rustup). |
 | [Rust](https://rust-lang.org/tools/install/) | rustup installs the version pinned in [rust-toolchain.toml](rust-toolchain.toml), including `x86_64-pc-windows-gnullvm`. |

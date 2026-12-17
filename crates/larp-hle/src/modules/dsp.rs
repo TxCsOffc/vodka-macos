@@ -110,7 +110,10 @@ fn asynchronous() -> bool {
 }
 
 fn threads() -> usize {
-    super::apu::threads_for(std::thread::available_parallelism().map_or(2, |n| n.get()), 8, 2)
+    // Use divisor 6 (instead of 8) so 12–15-core CPUs (e.g. 15-core Apple Silicon)
+    // still get 2 DSP workers — one per reverb submix — instead of integer-dividing
+    // 15 / 8 down to 1 single-threaded bottleneck.
+    super::apu::threads_for(std::thread::available_parallelism().map_or(2, |n| n.get()), 6, 2)
 }
 
 pub(crate) fn wait_until_none(count: &AtomicU32, what: &str) {
@@ -150,12 +153,12 @@ fn workers() -> &'static [Mutex<Sender<Job>>] {
                     .spawn(move || {
                         crate::modules::placement::console_float_mode();
                         use windows_sys::Win32::System::Threading::{
-                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
                         };
-                        // Keep FFT convolution reverb at HIGHEST on all CPUs so
-                        // heavy render/thin threads never preempt audio DSP.
+                        // Match the title's real-time audio mixer and XMA decoder priority (15)
+                        // so heavy title worker/render/thin threads never preempt reverb DSP.
                         // SAFETY: this thread's own pseudo handle.
-                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
                         while let Ok(job) = rx.recv() {
                             run(job);
                         }

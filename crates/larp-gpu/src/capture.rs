@@ -430,21 +430,13 @@ fn read_back_of(
     }
 }
 
-/// Saves a frame read back by [`read_back`] (8-bit color only).
+/// Saves a frame read back by [`read_back`] (8-bit RGBA/BGRA or 10-bit HDR10 R10G10B10A2).
 pub(crate) fn save_read_back(
     frame: u64,
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
     let f = footprint.Footprint;
-    let bgra = match f.Format {
-        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
-        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
-        other => {
-            tracing::warn!(format = other.0, "capture: picture not saved; not 8-bit colour");
-            return;
-        }
-    };
     let mut data = std::ptr::null_mut();
     // SAFETY: the copy finished (every submission is waited for); the
     // mapping spans the footprint's rows.
@@ -454,7 +446,93 @@ pub(crate) fn save_read_back(
         }
         let len = f.RowPitch as usize * f.Height as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        match f.Format {
+            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => {
+                let w = f.Width as usize;
+                let h = f.Height as usize;
+                let pitch = f.RowPitch as usize;
+                let mut nz_rgb = 0u64;
+                let mut nz_a = 0u64;
+                let mut max_rgba = [0u8; 4];
+                for y in 0..h {
+                    let row = &rows[y * pitch..y * pitch + w * 4];
+                    for x in 0..w {
+                        let r = row[x * 4];
+                        let g = row[x * 4 + 1];
+                        let b = row[x * 4 + 2];
+                        let a = row[x * 4 + 3];
+                        if (r | g | b) != 0 { nz_rgb += 1; }
+                        if a != 0 { nz_a += 1; }
+                        if r > max_rgba[0] { max_rgba[0] = r; }
+                        if g > max_rgba[1] { max_rgba[1] = g; }
+                        if b > max_rgba[2] { max_rgba[2] = b; }
+                        if a > max_rgba[3] { max_rgba[3] = a; }
+                    }
+                }
+                tracing::info!(
+                    frame,
+                    format = f.Format.0,
+                    width = f.Width,
+                    height = f.Height,
+                    nz_rgb,
+                    nz_a,
+                    max_rgba = ?max_rgba,
+                    "capture: saved RGBA8 frame"
+                );
+                save(frame, f.Width, f.Height, f.RowPitch as usize, false, rows);
+            }
+            DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {
+                save(frame, f.Width, f.Height, f.RowPitch as usize, true, rows);
+            }
+            DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_R10G10B10A2_TYPELESS => {
+                let w = f.Width as usize;
+                let h = f.Height as usize;
+                let pitch = f.RowPitch as usize;
+                let mut rgba = vec![0u8; w * h * 4];
+                let mut non_zero = 0u64;
+                let mut max_rgb = [0u16; 3];
+                for y in 0..h {
+                    let row = &rows[y * pitch..y * pitch + w * 4];
+                    let dst = &mut rgba[y * w * 4..(y + 1) * w * 4];
+                    for x in 0..w {
+                        let word = u32::from_le_bytes([
+                            row[x * 4],
+                            row[x * 4 + 1],
+                            row[x * 4 + 2],
+                            row[x * 4 + 3],
+                        ]);
+                        let r = (word & 0x3FF) as u16;
+                        let g = ((word >> 10) & 0x3FF) as u16;
+                        let b = ((word >> 20) & 0x3FF) as u16;
+                        if (r | g | b) != 0 {
+                            non_zero += 1;
+                            if r > max_rgb[0] { max_rgb[0] = r; }
+                            if g > max_rgb[1] { max_rgb[1] = g; }
+                            if b > max_rgb[2] { max_rgb[2] = b; }
+                        }
+                        dst[x * 4] = (r >> 2) as u8;
+                        dst[x * 4 + 1] = (g >> 2) as u8;
+                        dst[x * 4 + 2] = (b >> 2) as u8;
+                        dst[x * 4 + 3] = 255;
+                    }
+                }
+                tracing::info!(
+                    frame,
+                    format = f.Format.0,
+                    width = f.Width,
+                    height = f.Height,
+                    non_zero,
+                    max_r = max_rgb[0],
+                    max_g = max_rgb[1],
+                    max_b = max_rgb[2],
+                    "capture: saved HDR10 frame"
+                );
+                save(frame, f.Width, f.Height, w * 4, false, &rgba);
+            }
+            other => {
+                tracing::warn!(format = other.0, "capture: picture not saved; not 8-bit or 10-bit colour");
+            }
+        }
         buffer.Unmap(0, None);
     }
 }

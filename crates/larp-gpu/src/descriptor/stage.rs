@@ -1259,24 +1259,37 @@ fn named(key: u64, place: u64) -> Option<(u32, u32)> {
 /// no lock a making holds: the view an entry holds goes at the next
 /// [`sweep`], or when the entry's next view is made.
 pub(crate) fn left(start: u64, end: u64) {
+    left_many(&[(start, end)]);
+}
+
+/// Batched version of [`left`]: ends all `PLACED_TABLE` entries whose place
+/// falls in any `[start, end)` range under a single `NAMED` lock acquisition.
+pub(crate) fn left_many(ranges: &[(u64, u64)]) {
+    if ranges.is_empty() {
+        return;
+    }
     let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
     let Some(named) = named.as_mut() else { return };
-    let places: Vec<u64> = named.by_place.range(start..end).map(|(place, _)| *place).collect();
-    for place in places {
-        for (i, key) in named.by_place.remove(&place).unwrap_or_default() {
-            named.by_record.remove(&key);
-            if let Some(e) = PLACED_TABLE.made(i) {
-                // The generation first: a making that stores its view after
-                // this looks at it again and clears what it stored
-                // ([`take_entry`]).
-                let generation = e.generation.load(Acquire);
-                e.generation.store(if generation >= super::GENERATIONS { 1 } else { generation + 1 }, Release);
-                if e.key.swap(0, AcqRel) != 0 {
-                    moved_now();
+    let mut places = Vec::new();
+    for &(start, end) in ranges {
+        places.clear();
+        places.extend(named.by_place.range(start..end).map(|(place, _)| *place));
+        for &place in &places {
+            for (i, key) in named.by_place.remove(&place).unwrap_or_default() {
+                named.by_record.remove(&key);
+                if let Some(e) = PLACED_TABLE.made(i) {
+                    // The generation first: a making that stores its view after
+                    // this looks at it again and clears what it stored
+                    // ([`take_entry`]).
+                    let generation = e.generation.load(Acquire);
+                    e.generation.store(if generation >= super::GENERATIONS { 1 } else { generation + 1 }, Release);
+                    if e.key.swap(0, AcqRel) != 0 {
+                        moved_now();
+                    }
                 }
+                named.free.push(i);
+                count(N::NamedEnded);
             }
-            named.free.push(i);
-            count(N::NamedEnded);
         }
     }
 }

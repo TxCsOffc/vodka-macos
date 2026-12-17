@@ -1388,6 +1388,11 @@ impl HostPipeline {
         } else if zero_gs_rect {
             tracing::debug!(?shaders, "host pipeline: zero-GS TOPO(19) rectangle expansion active");
         }
+        let mut depth_state = g.depth;
+        if g.depth_format == DXGI_FORMAT_UNKNOWN && (depth_state.DepthEnable.as_bool() || depth_state.StencilEnable.as_bool()) {
+            depth_state.DepthEnable = windows::core::BOOL(0);
+            depth_state.StencilEnable = windows::core::BOOL(0);
+        }
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
@@ -1402,7 +1407,7 @@ impl HostPipeline {
             BlendState: host_blend(&g.blend, &g.targets),
             SampleMask: sample_mask,
             RasterizerState: g.rasterizer,
-            DepthStencilState: g.depth,
+            DepthStencilState: depth_state,
             InputLayout: if zero_gs_rect {
                 D3D12_INPUT_LAYOUT_DESC::default()
             } else {

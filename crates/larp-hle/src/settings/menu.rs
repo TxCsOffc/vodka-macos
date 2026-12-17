@@ -46,9 +46,12 @@ const ABOUT_ROWS: usize = 2;
 /// Rows of when its change takes effect.
 const EFFECT_ROWS: usize = 2;
 
-const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
+/// The settings page shown at each menu page (VODKA's own first, then the
+/// weather's); `None` at [`CONTROLS_PAGE`].
+const PAGES: [Option<Page>; PAGE_COUNT] =
+    [Some(Page::Picture), Some(Page::Untested), None, Some(Page::Weather)];
 const CONTROLS_PAGE: usize = 2;
-const PAGE_COUNT: usize = 3;
+const PAGE_COUNT: usize = 4;
 
 const AIM_SENS_STEPS: &[f32] = &[
     0.0004, 0.0006, 0.0008, 0.0010, 0.0012, 0.0015, 0.0018, 0.0022, 0.0026, 0.0030, 0.0040, 0.0050,
@@ -136,7 +139,7 @@ pub(super) struct Menu {
 /// at the launch alone.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
     (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == PAGES[page] && !s.opts[i].def.at_launch() && !s.opts[i].def.ini_only())
+        .filter(|&i| Some(s.opts[i].def.page) == PAGES[page] && !s.opts[i].def.at_launch() && !s.opts[i].def.ini_only())
         .collect()
 }
 
@@ -182,6 +185,19 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     let Some(s) = guard.as_mut() else {
         return false;
     };
+
+    if let Some(live_fp) = crate::firstperson::take_native_sync()
+        && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
+    {
+        // Keep the live menu row and F7 toggle aligned with the title's native 1P/3P prompt
+        // without rewriting the startup preference in `settings.ini`.
+        let pick = Some(usize::from(live_fp));
+        s.opts[o].wanted = pick;
+        s.opts[o].running = pick;
+        if s.menu.open {
+            show(s);
+        }
+    }
 
     // While listening for a rebind, capture the next keyboard key or Mouse1..Mouse5 click.
     if s.menu.open
@@ -681,8 +697,8 @@ fn when_text(when: When) -> (&'static str, Tone) {
 
 fn title_bar(page: usize) -> Row {
     let mut title = vec![span(1, "Settings", Tone::Heading)];
-    let mut column = 42;
-    for (i, name) in ["Picture", "Untested", "Controls"].iter().enumerate() {
+    let mut column = 12;
+    for (i, name) in ["Picture", "Untested", "Controls", "Weather"].iter().enumerate() {
         let tone = if i == page { Tone::Value } else { Tone::Dim };
         let text = if i == page {
             format!("[{name}]")
@@ -867,6 +883,22 @@ fn show_controls(s: &State) {
     overlay::show(Panel { columns: COLUMNS, rows });
 }
 
+/// The current weather and season, when something reports them
+/// ([`super::set_world_line`]): a row per line (at most four), each cut to the
+/// panel's width.
+fn world_row() -> Vec<Row> {
+    let text = super::world_line();
+    let max = (COLUMNS - 2) as usize;
+    text.lines()
+        .filter(|line| !line.is_empty())
+        .take(4)
+        .map(|line| {
+            let line: String = line.chars().take(max).collect();
+            row(Band::Plain, vec![span(1, line, Tone::Value)])
+        })
+        .collect()
+}
+
 /// The panel for the menu as it stands, shown from the next present.
 fn show(s: &mut State) {
     let page = s.menu.page;
@@ -880,8 +912,13 @@ fn show(s: &mut State) {
     let top = s.menu.top[page];
     let mut rows = Vec::new();
     rows.push(title_bar(page));
-    let about_page = match PAGES[page] {
+    // The weather's status, above the weather's own options.
+    if PAGES[page] == Some(Page::Weather) {
+        rows.extend(world_row());
+    }
+    let about_page = match PAGES[page].unwrap_or(Page::Picture) {
         Page::Picture => "Read in the title's code.",
+        Page::Weather => "The weather and the length of day and night.",
         Page::Untested => "Read by the title; their effect on this host is not known.",
     };
     rows.push(row(
@@ -990,6 +1027,35 @@ fn show(s: &mut State) {
                 Tone::Fixed,
             )],
         );
+    } else if s.menu.note.is_none() && s.live {
+        let (weather_on, rain_on) = super::weather_hooks();
+        let notice = selected.and_then(|o| match o.def.target {
+            Target::RainFix if !weather_on && !rain_on => {
+                Some("Off until Rain Fix or Dynamic Weather Fix is enabled in Launcher.")
+            }
+            Target::WeatherSeasons
+            | Target::RainChance
+            | Target::RainLength
+            | Target::Hurricanes
+            | Target::DayLength
+            | Target::NightLength
+            | Target::Fog
+            | Target::Clouds
+            | Target::WetSeasonRain
+            | Target::SeasonDays
+            | Target::ShuffleSeason
+            | Target::WeatherPreview
+            | Target::SeasonOn(_)
+                if !weather_on =>
+            {
+                Some("Off until Dynamic Weather Fix is enabled in Launcher.")
+            }
+            _ => None,
+        });
+        if let Some(msg) = notice {
+            let last = rows.len() - 1;
+            rows[last] = row(Band::Plain, vec![span(1, msg, Tone::Fixed)]);
+        }
     }
     rows.push(rule());
     let hints = if s.menu.edit.is_some() && selected.is_some_and(|o| o.def.target == Target::FirstPersonFov) {

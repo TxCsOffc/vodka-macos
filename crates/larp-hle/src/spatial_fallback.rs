@@ -196,8 +196,8 @@ unsafe extern "system" fn hook_spatial_init(
         // report of missing sounds otherwise cannot tell this path from the
         // fallback below (#3794).
         tracing::info!(
-            headphones,
-            device_changed,
+            headphones = headphones & 0xFF,
+            device_changed = device_changed & 0xFF,
             "audio: the title set up its spatial output on the selected endpoint (no fallback)"
         );
         return ret;

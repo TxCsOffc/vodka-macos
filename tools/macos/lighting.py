@@ -29,7 +29,8 @@ def fingerprint(lib):
     runtime = [(str(p.resolve()), setup.digest(p)) for p in files]
     settings = {k: v for k, v in os.environ.items()
                 if k.startswith("D3DM_") or k in ("WINEDLLPATH", "WINEDLLOVERRIDES", "WINEPREFIX",
-                                                 "LARP_TEST_WINEPREFIX", "LARP_D3DMETAL_VERSION")}
+                                                 "LARP_TEST_WINEPREFIX", "LARP_D3DMETAL_VERSION",
+                                                 "CX_X86_EMULATOR", "VODKA_CROSSARCH")}
     return hashlib.sha256(json.dumps([device, version, runtime, settings], sort_keys=True).encode()).hexdigest()
 
 

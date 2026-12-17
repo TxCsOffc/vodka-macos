@@ -1278,7 +1278,9 @@ pub fn landed(into: Destination, ok: bool) {
 /// The drain still resolves every reference and owns the command order.
 /// Adapted from larpcity/larp#5698, including VODKA's GPU detile ops.
 pub(crate) fn prepare_burst(ops: &[Op]) {
-    const MIN_BATCH: usize = 64;
+    // Creating 4+ streamed mip textures inline on the submission thread
+    // spikes prep_mips_ms during fast driving; parallelize starting at 4 textures.
+    const MIN_BATCH: usize = 4;
     if ops.len() < MIN_BATCH {
         return;
     }
@@ -1299,6 +1301,13 @@ pub(crate) fn prepare_burst(ops: &[Op]) {
             Op::Shows { hosted, .. } => note(hosted),
         }
     }
+    prepare_hosted(pending);
+}
+
+/// Fan out unmade host texture creations (`Hosted::texture`) across background
+/// burst helpers when a drain encounters 4 or more unmade textures.
+pub(crate) fn prepare_hosted(pending: Vec<Arc<Hosted>>) {
+    const MIN_BATCH: usize = 4;
     if pending.len() < MIN_BATCH {
         return;
     }
@@ -2135,12 +2144,20 @@ pub(crate) fn kept_bytes() -> u64 {
 pub(crate) fn submission() {
     static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
     let frame = crate::frame::current();
-    if LAST_TRIM_FRAME.load(Relaxed) == frame || LAST_TRIM_FRAME.swap(frame, Relaxed) == frame {
+    if LAST_TRIM_FRAME.load(Relaxed) == frame {
         return;
     }
-    with_mips(|m| m.store.trim());
-    if compact_enabled() {
-        check_compaction();
+    // Optional once-per-frame cache upkeep: never block the relay thread on
+    // `MIPS` if a streaming worker holds it; retry next submission instead.
+    if let Ok(mut guard) = MIPS.try_lock() {
+        LAST_TRIM_FRAME.store(frame, Relaxed);
+        if let Some(m) = guard.as_mut() {
+            m.store.trim();
+        }
+        drop(guard);
+        if compact_enabled() {
+            check_compaction();
+        }
     }
 }
 

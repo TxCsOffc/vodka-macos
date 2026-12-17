@@ -18,6 +18,7 @@ mod shader;
 mod subrender;
 mod translate;
 mod weather;
+mod rain;
 
 use std::path::PathBuf;
 
@@ -244,7 +245,7 @@ fn main() -> Result<()> {
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
-    match cli.command {
+    let res = match cli.command {
         Command::Inspect {
             file,
             imports,
@@ -308,8 +309,13 @@ fn main() -> Result<()> {
             run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
         }
         Command::Config => show_config(),
-        Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
-    }
+        Command::Nvprofile => {
+            larp_core::logging::flush();
+            std::process::exit(larp_hle::nvprofile::command());
+        }
+    };
+    larp_core::logging::flush();
+    res
 }
 
 fn show_config() -> Result<()> {
