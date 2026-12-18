@@ -379,6 +379,17 @@ verified over Bluetooth in earlier sessions.
   and the report cannot select both concurrently. This stack sends the motor
   encoding only while a motor level is non-zero, leaving the rest of the time
   to PadHaptics audio.
+- **Bluetooth on macOS.** The voice-coil (`PadHaptics`) path needs the pad's
+  4-channel audio endpoint, and macOS only creates that endpoint on USB. Over
+  Bluetooth only the HID paths reach the pad (motor emulation, triggers, light
+  bar), and the player logs that it found no 4-channel endpoint.
+  [dualsense-mac-bluetooth](https://github.com/TxCsOffc/dualsense-mac-bluetooth)
+  (MIT) adds a 4-channel "DualSense Wireless Controller" device for a pad on
+  Bluetooth, and `select_endpoint` takes it as is. With VODKA v0.7.6 on GTA VI
+  `1.0.2.1` and a Bluetooth pad, the log shows
+  `haptics: playing on the controller's channels 3 and 4 name="Speakers (DualSense Wireless Controller)" channels=4`.
+  It needs the Bluetooth link kept out of power saving (`sudo ./link.sh on`,
+  again after every restart); otherwise input and haptics stutter.
 - `LARP_DS_VEHICLE_MOTOR_MUTE` also leaves the crash effect intact because the
   crash classic-motor override is applied after tuning in the pad writer.
 - The `LARP_DS_HAPTICS` / `LARP_DS_TRIGGERS` switches from upstream are
