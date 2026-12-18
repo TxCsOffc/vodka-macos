@@ -366,6 +366,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
         let mut result = None;
         if missing.is_empty() {
+            list.flush_pending_barriers();
             let mut d = title;
             d.header.next = std::ptr::null_mut();
             d.command_list = list.list.as_raw();

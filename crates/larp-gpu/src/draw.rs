@@ -6093,11 +6093,11 @@ impl State {
         self.held.push(HeldResource(from.buffer.clone()));
         self.held.push(HeldResource(to.buffer.clone()));
         let (src, dst) = (from.offset(count), to.offset(args) + 4);
-        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        crate::barriers::copy_buffers_before(list, &from.buffer, &to.buffer);
         // SAFETY: an open list; both host copies are live and held by `self.held`,
         // and four bytes lie in each at these offsets.
         unsafe { list.list.CopyBufferRegion(&to.buffer, dst, &from.buffer, src, 4) };
-        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+        crate::barriers::copy_buffers_after(list, &from.buffer, &to.buffer);
     }
 
     /// For a buffer SRV (raw, structured, or typed — e.g. sorted weather
@@ -8479,6 +8479,7 @@ impl State {
         });
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached on `self.last_sig`.
+        list.flush_pending_barriers();
         let signature = &self.last_sig.2.as_ref().unwrap().0;
         if let Some((param, dword)) = parts {
             unsafe {

@@ -4713,6 +4713,104 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
         .map(|(k, e)| (k.0, e.end - k.0))
 }
 
+/// Returns the already-materialized `Shadow` for title buffer `resource` at
+/// `[start, start + len)` only when it is the sole registered buffer covering
+/// that range (no overlapping/nested/enclosing aliases). Read-only and never
+/// materializes a new shadow.
+fn existing_unique_buffer_in(
+    map: &Buffers,
+    resource: usize,
+    start: u64,
+    end: u64,
+) -> Option<Arc<Shadow>> {
+    let entry = map.get(&(start, resource))?;
+    if entry.end < end {
+        return None;
+    }
+    let shadow = entry.shadow.as_ref()?;
+    if map
+        .range((start, 0)..(end, 0))
+        .any(|(&(s, r), _)| (s, r) != (start, resource))
+    {
+        return None;
+    }
+    if map
+        .range(..(start, resource))
+        .rev()
+        .take(32)
+        .any(|(_, e)| e.end > start)
+    {
+        return None;
+    }
+    Some(shadow.clone())
+}
+
+/// Batched, thread-local-cached lookup for [`existing_unique_buffer`]: serves
+/// repeated lookups lock-free while `OPENED` (`buffers_mut()`) is unchanged,
+/// and acquires `BUFFERS.read()` at most once across an entire barrier group
+/// on cache misses.
+pub(crate) struct UniqueBufferLookup {
+    opened: u64,
+    guard: Option<std::sync::RwLockReadGuard<'static, Buffers>>,
+}
+
+struct UniqueBufCache {
+    opened: u64,
+    slots: [Option<(usize, u64, u64, Option<Arc<Shadow>>)>; 64],
+}
+
+impl Default for UniqueBufCache {
+    fn default() -> Self {
+        Self { opened: u64::MAX, slots: [const { None }; 64] }
+    }
+}
+
+thread_local! {
+    static UNIQUE_BUF_CACHE: std::cell::RefCell<UniqueBufCache> = std::cell::RefCell::new(UniqueBufCache::default());
+}
+
+impl UniqueBufferLookup {
+    pub(crate) fn new() -> Self {
+        Self { opened: OPENED.load(Ordering::Acquire), guard: None }
+    }
+
+    pub(crate) fn get(&mut self, resource: usize, start: u64, len: u64) -> Option<Arc<Shadow>> {
+        let end = start.checked_add(len.max(1))?;
+        if crate::pieces::holds(start, len) {
+            return None;
+        }
+        let slot = ((resource >> 4) ^ ((start >> 12) as usize)) & 63;
+        let cached = UNIQUE_BUF_CACHE.with_borrow_mut(|cache| {
+            if cache.opened != self.opened {
+                cache.opened = self.opened;
+                for s in &mut cache.slots {
+                    *s = None;
+                }
+                return None;
+            }
+            if let Some((r, s, l, ref hit)) = cache.slots[slot]
+                && r == resource
+                && s == start
+                && l == len
+            {
+                return Some(hit.clone());
+            }
+            None
+        });
+        if let Some(hit) = cached {
+            return hit;
+        }
+        let map = self.guard.get_or_insert_with(buffers);
+        let found = existing_unique_buffer_in(map, resource, start, end);
+        UNIQUE_BUF_CACHE.with_borrow_mut(|cache| {
+            if cache.opened == self.opened {
+                cache.slots[slot] = Some((resource, start, len, found.clone()));
+            }
+        });
+        found
+    }
+}
+
 /// The copy of the innermost title buffer holding `[address, address +
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).

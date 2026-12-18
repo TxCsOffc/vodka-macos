@@ -1078,12 +1078,66 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        let prune = crate::barriers::barrier_prune_enabled();
         LEGACY.with_borrow_mut(|host| {
             host.clear();
-            host.extend(barriers.iter().filter_map(|b| host_barrier(list, b)));
+            if prune {
+                let mut transitions: Vec<(usize, u32, u32, u32)> = Vec::new();
+                for b in barriers {
+                    if b.kind == 0 {
+                        const BEGIN_ONLY: u32 = 1;
+                        if b.flags & BEGIN_ONLY == 0 && crate::resource::host_side(b.first).is_some() {
+                            let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
+                            transitions.push((b.first as usize, subresource, before, b.last as u32));
+                        }
+                    } else if let Some(hb) = host_barrier(list, b) {
+                        host.push(hb);
+                    }
+                }
+                if !transitions.is_empty() {
+                    crate::barriers::title_transitions(list, &transitions);
+                }
+            } else {
+                host.extend(barriers.iter().filter_map(|b| host_barrier(list, b)));
+            }
             // Buffers have host copies, not resources the barrier can name:
-            // a barrier on one waits for every shader write before it.
-            if barriers.iter().any(|b| {
+            // when `LARP_BARRIER_PRUNE=1`, resolve each title buffer to its
+            // unique shadow buffer for a scoped UAV barrier; fall back to a
+            // global `UAV_BARRIER` only if any buffer has no unique shadow.
+            let mut scoped_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
+            if prune {
+                use windows::core::Interface;
+                let mut lookup = crate::shadow::UniqueBufferLookup::new();
+                let mut need_global = false;
+                let mut any_buf = false;
+                for b in barriers {
+                    if b.kind != 1
+                        && !b.first.is_null()
+                        && let Some((ptr, len)) = crate::resource::buffer_bytes(b.first)
+                    {
+                        any_buf = true;
+                        if let Some(shadow) = lookup.get(b.first as usize, ptr as u64, len) {
+                            let raw = shadow.buffer.as_raw().cast_const().cast();
+                            if !host.iter().any(|h| h.kind == 2 && h.first == raw) {
+                                list.keep(&shadow.buffer);
+                                host.push(Barrier { kind: 2, flags: 0, first: raw, second: 0, last: 0 });
+                                scoped_shadows.push(shadow);
+                            }
+                        } else {
+                            need_global = true;
+                            break;
+                        }
+                    }
+                }
+                if any_buf {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+                    if need_global {
+                        host.retain(|h| !(h.kind == 2 && scoped_shadows.iter().any(|s| s.buffer.as_raw().cast_const().cast() == h.first)));
+                        host.push(UAV_BARRIER);
+                    }
+                }
+            } else if barriers.iter().any(|b| {
                 b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
             }) {
                 host.push(UAV_BARRIER);
@@ -1098,16 +1152,18 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
                 const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
                 // SAFETY: the same layout; borrowed resource pointers, never
-                // released through this slice.
+                // released through this slice (`scoped_shadows` outlives the call).
                 let host = unsafe {
                     std::slice::from_raw_parts(
                         host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
                         host.len(),
                     )
                 };
+                list.flush_pending_barriers();
                 // SAFETY: an open list and live resources.
                 unsafe { list.list.ResourceBarrier(host) };
             }
+            drop(scoped_shadows);
         });
     }
     0
@@ -1204,7 +1260,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     } else {
         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
     }
-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    crate::barriers::copy_buffers_before(list, &from.buffer, &to.buffer);
     list.note_gpu_work();
     list.bump_indirect_epoch();
     // SAFETY: an open list; the ranges lie in the live buffers (checked
@@ -1223,14 +1279,14 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
+            crate::barriers::copy_buffer_between(list, &from.buffer);
             list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
             list.keep(&through);
         } else {
             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
     }
-    crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    crate::barriers::copy_buffers_after(list, &from.buffer, &to.buffer);
     true
 }
 
@@ -1488,7 +1544,7 @@ fn owned_footprint_source(
     #[cfg(feature = "diagnostics")]
     crate::regions::on_card(0, data as usize, bytes as usize);
     let at = shadow.offset(data);
-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    crate::barriers::copy_source_before(list, &shadow.buffer);
     if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
         return Some((shadow.buffer.clone(), at));
     }
@@ -1575,7 +1631,11 @@ fn read_back(
         to.resource = buffer.as_raw().cast_const().cast();
         to.footprint = placed;
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
-        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        let src_sub = src.footprint.offset as u32;
+        let tex_layout = crate::resource::host_copy(src.resource)
+            .and_then(|c| list.layout_of_now(&c, src_sub))
+            .unwrap_or(crate::barriers::LAYOUT_COMMON);
+        crate::barriers::copy_tex_to_buf_before(list, texture, src_sub, tex_layout, &buffer);
         // SAFETY: an open list; both locations in the host's layout, naming
         // a live texture and the live host copy, which the list keeps; the
         // footprint lies in the copy (checked above); the box is the
@@ -1584,7 +1644,7 @@ fn read_back(
             list.list
                 .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
         };
-        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+        crate::barriers::copy_tex_to_buf_after(list, texture, src_sub, tex_layout, &buffer);
         return Ok(());
     }
     let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, size).ok_or("no read-back buffer")?;
@@ -1659,10 +1719,11 @@ pub(crate) fn copy_into_block(
     uses(list, resource, COPY_SOURCE);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
+    let tex_layout = list.layout_of_now(&copy, subresource).unwrap_or(crate::barriers::LAYOUT_COMMON);
     if let Some([to_barrier, _]) = bracket {
         crate::barriers::record_textures(&list.list, &[to_barrier]);
     } else if copy.rest().is_none() {
-        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        crate::barriers::copy_tex_to_buf_before(list, texture, subresource, tex_layout, buffer);
     }
     list.note_gpu_work();
     list.bump_indirect_epoch();
@@ -1684,7 +1745,7 @@ pub(crate) fn copy_into_block(
     if let Some([_, from_barrier]) = bracket {
         crate::barriers::record_textures(&list.list, &[from_barrier]);
     } else if copy.rest().is_none() {
-        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+        crate::barriers::copy_tex_to_buf_after(list, texture, subresource, tex_layout, buffer);
     }
     list.keep(buffer);
     true
@@ -2724,11 +2785,17 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
 /// (the clocks a few frames later for its frame statistics, the
 /// watchdog's location markers at a crash).
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+    if let Some(list) = host_list(this) {
+        list.flush_pending_barriers();
+    }
     crate::queues::write(crate::queues::WRITE_VALUE32);
     value_written(this, address, u64::from(value));
     write_value(this, address, Written::Value(u64::from(value)), 4);
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
+    if let Some(list) = host_list(this) {
+        list.flush_pending_barriers();
+    }
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
     let what = match flags {
